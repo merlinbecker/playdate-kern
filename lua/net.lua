@@ -1,7 +1,11 @@
 -- Minimaler HTTP-Wrapper: genau eine Anfrage gleichzeitig, Antwort per Callback.
--- API gegen die aktuelle SDK-Doku prüfen (playdate.network.http, SDK 2.x).
+-- API nach Inside Playdate (SDK 3.x, playdate.network): http.new fragt beim ersten Zugriff je
+-- Server nach der Erlaubnis (das Spiel pausiert dabei); abgelehnt → nil und Fehlertext.
+-- Adresse und Schlüssel aus Config (settings.lua, Spec 037).
 
-Net = { busy = false, enabled = false, lastError = nil }
+Net = { busy = false, enabled = false, lastError = nil, unauthorized = false }
+
+local REASON <const> = "Karten abholen, Sprachaufträge senden und das Gerät koppeln"
 
 function Net.init()
   playdate.network.setEnabled(true, function(err)
@@ -10,18 +14,24 @@ function Net.init()
   end)
 end
 
--- cb(ok, status, body)
+-- cb(ok, status, body); status 0 = keine Verbindung (lastError sagt warum)
 function Net.request(method, path, body, cb)
   if Net.busy then return false end
-  local conn, err = playdate.network.http.new(Config.server, Config.port, Config.ssl,
-    "Sprachaufträge an deinen Assistenten senden und Antworten abholen")
+  if not Config.server then
+    Net.lastError = "keine Serveradresse"
+    cb(false, 0, nil)
+    return true
+  end
+  local conn, err = playdate.network.http.new(Config.server, Config.port, Config.ssl, REASON)
   if not conn then
-    Net.lastError = err
+    Net.lastError = err or "Netzwerk nicht erlaubt"
     cb(false, 0, nil)
     return true
   end
   Net.busy = true
-  local headers = { ["X-Token"] = Config.token }
+  if conn.setConnectTimeout then conn:setConnectTimeout(10) end
+  local headers = {}
+  if Config.token then headers["X-Token"] = Config.token end
   local done = false
   local function finish(ok)
     if done then return end
@@ -29,8 +39,11 @@ function Net.request(method, path, body, cb)
     local status = conn:getResponseStatus() or 0
     local n = conn:getBytesAvailable() or 0
     local data = n > 0 and conn:read(n) or ""
+    if status == 0 then Net.lastError = conn:getError() or "keine Verbindung" end
     conn:close()
     Net.busy = false
+    if status == 401 and Config.token then Net.unauthorized = true end
+    if status >= 200 and status < 300 then Net.unauthorized = false end
     cb(ok and status >= 200 and status < 300, status, data)
   end
   conn:setRequestCompleteCallback(function() finish(true) end)
@@ -46,6 +59,7 @@ function Net.request(method, path, body, cb)
   if not ok then
     Net.lastError = e
     done = true
+    conn:close()
     Net.busy = false
     cb(false, 0, nil)
   end
