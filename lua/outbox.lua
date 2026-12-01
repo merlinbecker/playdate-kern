@@ -23,6 +23,13 @@ function Outbox.addChoice(cardId, value)
   save()
 end
 
+-- Abhaken bzw. wieder öffnen eines Checklistenpunkts (Spec 006/012): action = "check"|"uncheck"
+function Outbox.addCheck(cardId, itemId, action)
+  local id = string.format("i%x%04x", playdate.getSecondsSinceEpoch(), math.random(0, 0xffff))
+  table.insert(Outbox.items, { kind = "choice", id = id, card = cardId, action = action, item = itemId })
+  save()
+end
+
 function Outbox.pending() return #Outbox.items end
 
 local function fail()
@@ -86,7 +93,12 @@ local function stepRecording(item)
 end
 
 local function stepChoice(item)
-  local body = json.encode({ id = item.id, card = item.card, value = item.value })
+  local body
+  if item.action then
+    body = json.encode({ id = item.id, card = item.card, action = item.action, item = item.item })
+  else
+    body = json.encode({ id = item.id, card = item.card, value = item.value })
+  end
   Net.request("POST", "/interaction", body, function(ok)
     if not ok then return fail() end
     success()
