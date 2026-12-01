@@ -1,5 +1,8 @@
 -- Store-and-forward: Aufnahmen und Interaktionen werden gespeichert und
 -- bei Verbindung schrittweise hochgeladen. Überlebt App-Neustarts (datastore).
+-- Ohne Netz bleibt alles im Puffer; jeder erfolglose Versuch verlängert die Pause (2 s bis 60 s).
+-- Gesendet wird im Hintergrund, höchstens eine Anfrage gleichzeitig, nie während der Aufnahme.
+-- Doppelte Uploads erkennt der Server an der Aufnahme-ID (GET /rec/{id}, done idempotent).
 
 Outbox = { items = {}, retryAt = 0, backoff = 2, info = "" }
 
@@ -13,7 +16,7 @@ end
 
 function Outbox.addRecording(id, bytes, rate)
   local chunks = math.max(1, math.ceil(bytes / CHUNK))
-  table.insert(Outbox.items, { kind = "rec", id = id, chunks = chunks, rate = rate, next = nil })
+  table.insert(Outbox.items, { kind = "rec", id = id, chunks = chunks, rate = rate, next = nil, bytes = bytes })
   save()
 end
 
@@ -32,7 +35,25 @@ end
 
 function Outbox.pending() return #Outbox.items end
 
+-- Wartende Aufnahmen im Puffer (ohne die gerade laufende)
+function Outbox.waiting()
+  local n = 0
+  for i, it in ipairs(Outbox.items) do
+    if it.kind == "rec" and not (i == 1 and Outbox.sending) then n = n + 1 end
+  end
+  return n
+end
+
+-- Fortschritt der laufenden Aufnahme: gesendete und gesamte Bytes, sonst nil
+function Outbox.progress()
+  local it = Outbox.items[1]
+  if not Outbox.sending or not it or it.kind ~= "rec" then return nil end
+  local total = it.bytes or it.chunks * CHUNK
+  return math.min(total, (it.next or 0) * CHUNK), total
+end
+
 local function fail()
+  Outbox.sending = false
   Outbox.retryAt = playdate.getCurrentTimeMilliseconds() + Outbox.backoff * 1000
   Outbox.backoff = math.min(Outbox.backoff * 2, 60)
   Outbox.info = "offline, neuer Versuch …"
@@ -40,6 +61,7 @@ end
 
 local function success()
   Outbox.backoff = 2
+  Outbox.info = ""
 end
 
 local function readChunk(id, n)
@@ -70,7 +92,7 @@ local function stepRecording(item)
     end)
   elseif item.next < item.chunks then
     local n = item.next
-    Outbox.info = string.format("sende %d/%d", n + 1, item.chunks)
+    Outbox.sending = true
     Net.request("PUT", "/rec/" .. item.id .. "/chunk/" .. n, readChunk(item.id, n), function(ok)
       if not ok then return fail() end
       success()
@@ -85,6 +107,7 @@ local function stepRecording(item)
       if status == 409 then item.next = nil else -- Server fehlt etwas: neu abgleichen
         playdate.file.delete("rec/" .. item.id .. ".raw")
         table.remove(Outbox.items, 1)
+        Outbox.sending = false
         Outbox.info = "gesendet"
       end
       save()
