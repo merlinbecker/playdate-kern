@@ -33,6 +33,16 @@ function Outbox.addCheck(cardId, itemId, action)
   save()
 end
 
+-- Interaktion aus einem Fokusziel des Rasters (Spec 042): a geht unverändert an POST /interaction,
+-- ergänzt um eine neue id und die Fassung der Karte (Vertrag § 2, Regel 3)
+function Outbox.addInteraction(cardId, a)
+  local id = string.format("i%x%04x", playdate.getSecondsSinceEpoch(), math.random(0, 0xffff))
+  local copy = {}
+  for k, v in pairs(a or {}) do copy[k] = v end
+  table.insert(Outbox.items, { kind = "choice", id = id, card = cardId, a = copy })
+  save()
+end
+
 function Outbox.pending() return #Outbox.items end
 
 -- Wartende Aufnahmen im Puffer (ohne die gerade laufende)
@@ -117,7 +127,12 @@ end
 
 local function stepChoice(item)
   local body
-  if item.action then
+  if item.a then
+    local msg = {}
+    for k, v in pairs(item.a) do msg[k] = v end
+    msg.id, msg.card = item.id, item.card
+    body = json.encode(msg)
+  elseif item.action then
     body = json.encode({ id = item.id, card = item.card, action = item.action, item = item.item })
   else
     body = json.encode({ id = item.id, card = item.card, value = item.value })

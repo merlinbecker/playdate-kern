@@ -5,15 +5,11 @@
 --   4. POST /geraet/v1/kopplung/abholen {kopplung} alle intervall Sekunden:
 --      202 offen, 200 {schluessel, geraet, name}, 410 abgelaufen → neuer Code
 -- Das Geheimnis der Kopplung bleibt nur im Speicher; nach einem Neustart gibt es einen neuen Code.
-local gfx <const> = playdate.graphics
-
 Pairing = { active = false, onDone = nil }
 
-local W <const>, H <const>, PAD <const>, HEADER <const> = 400, 240, 10, 24
 local NAME <const> = "Playdate"
 
 local p = { state = "idle" }   -- address | keyboard | start | wait | code | error
-local bigCache = { text = nil, img = nil, scale = 1 }
 
 local function now() return playdate.getCurrentTimeMilliseconds() end
 
@@ -37,6 +33,7 @@ end
 
 function Pairing.begin(askAddress)
   Pairing.active = true
+  Pairing.invalidate()
   if playdate.keyboard.isVisible() then playdate.keyboard.hide() end
   p = { state = (askAddress or not Settings.hasServer()) and "address" or "start" }
 end
@@ -120,60 +117,50 @@ function Pairing.update()
   end
 end
 
--- Systemschrift fett, als Bild skaliert (keine eigene Schrift nötig)
-local function drawBig(text, cy)
-  if bigCache.text ~= text then
-    local font = gfx.getSystemFont(gfx.font.kVariantBold)
-    local w, h = font:getTextWidth(text), font:getHeight()
-    local img = gfx.image.new(w, h)
-    gfx.pushContext(img)
-    font:drawText(text, 0, 0)
-    gfx.popContext()
-    bigCache = { text = text, img = img, scale = math.max(1, math.min(3, math.floor((W - 2 * PAD) / w))) }
-  end
-  local img, s = bigCache.img, bigCache.scale
-  local w, h = img:getSize()
-  img:drawScaled(math.floor((W - w * s) / 2), math.floor(cy - h * s / 2), s)
-end
+-- Bildschirm als Textblöcke; gezeichnet mit Tiles.screen (Schrift-Glyphs der Tilemap, Spec 042),
+-- nur ohne Tilemap mit dem alten Renderer. Neu gezeichnet wird nur, wenn sich etwas ändert.
+local lastKey = nil
 
-local function lines(y, width, ...)
-  for _, t in ipairs({ ... }) do
-    if t and t ~= "" then
-      local _, h = gfx.drawTextInRect(t, PAD, y, width, 80)
-      y = y + math.max(h, 18) + 4
-    end
+local function spec()
+  local blocks, cols = {}, nil
+  local function add(s, bold) if s and s ~= "" then blocks[#blocks + 1] = { s = s, bold = bold } end end
+  if p.state == "keyboard" then
+    cols = math.floor(playdate.keyboard.left() / 8) - 2
+    add("Serveradresse", true)
+    add(playdate.keyboard.text)
+    add("host oder host:port (https). Im LAN: http://192.168.1.20:8000")
+  elseif p.state == "address" then
+    add("Serveradresse eingeben", true)
+    add(p.message)
+    add("Adresse deines Pocket Concierge, z. B. host:8443 (https) oder im LAN http://192.168.1.20:8000.")
+    add("A: eingeben", true)
+  elseif p.state == "start" or p.state == "wait" then
+    add("Verbinde mit " .. Settings.formatAddress() .. " …")
+  elseif p.state == "code" then
+    add("Auf /karten/: Gerät anmelden > Gerät zeigt einen Code", true)
+    local c = p.code
+    if #c == 8 then c = c:sub(1, 4) .. "-" .. c:sub(5) end
+    blocks[#blocks + 1] = { big = c }
+    local left = math.max(0, math.floor((p.expiresAt - now()) / 1000))
+    add(string.format("gültig noch %d:%02d · %s", left // 60, left % 60, Settings.formatAddress()))
+    add(p.message)
+  elseif p.state == "error" then
+    add("Kopplung fehlgeschlagen", true)
+    add(p.message)
+    add("A: erneut versuchen · Menü: Server ändern")
   end
-  return y
+  return { title = "Pocket Concierge koppeln", cols = cols, blocks = blocks }
 end
 
 function Pairing.draw()
-  gfx.clear(gfx.kColorWhite)
-  gfx.fillRect(0, 0, W, HEADER)
-  gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
-  gfx.drawText("*Pocket Concierge koppeln*", PAD, 4)
-  gfx.setImageDrawMode(gfx.kDrawModeCopy)
-  local width = W - 2 * PAD
-  local y = HEADER + 10
-  if p.state == "keyboard" then
-    width = playdate.keyboard.left() - 2 * PAD
-    lines(y, width, "*Serveradresse*", playdate.keyboard.text,
-      "host oder host:port (https). Im LAN: http://192.168.1.20:8000")
-  elseif p.state == "address" then
-    lines(y, width, "*Serveradresse eingeben*", p.message and ("_" .. p.message .. "_"),
-      "Adresse deines Pocket Concierge, z. B. host:8443 (https) oder im LAN http://192.168.1.20:8000.",
-      "*A*: eingeben")
-  elseif p.state == "start" or p.state == "wait" then
-    lines(y, width, "Verbinde mit " .. Settings.formatAddress() .. " …")
-  elseif p.state == "code" then
-    lines(y, width, "Auf /karten/: *Gerät anmelden > Gerät zeigt einen Code*")
-    local c = p.code
-    if #c == 8 then c = c:sub(1, 4) .. "-" .. c:sub(5) end
-    drawBig(c, 118)
-    local left = math.max(0, math.floor((p.expiresAt - now()) / 1000))
-    lines(170, width, string.format("gültig noch %d:%02d · %s", left // 60, left % 60, Settings.formatAddress()),
-      p.message)
-  elseif p.state == "error" then
-    lines(y, width, "*Kopplung fehlgeschlagen*", p.message,
-      "*A*: erneut versuchen · Menü: Server ändern")
-  end
+  local sp = spec()
+  local parts = { sp.cols or "" }
+  for _, b in ipairs(sp.blocks) do parts[#parts + 1] = (b.big and "!" or (b.bold and "*" or "")) .. (b.big or b.s) end
+  local key = table.concat(parts, "\n")
+  if key == lastKey and not playdate.keyboard.isVisible() then return end
+  lastKey = key
+  if Tiles.ready then Tiles.screen(sp) else Renderer.screen(sp) end
 end
+
+-- Nach dem Verlassen der Kopplung beim nächsten Mal sicher neu zeichnen
+function Pairing.invalidate() lastKey = nil end
