@@ -137,10 +137,19 @@ local function stepChoice(item)
   else
     body = json.encode({ id = item.id, card = item.card, value = item.value })
   end
-  Net.request("POST", "/interaction", body, function(ok)
-    if not ok then return fail() end
+  Net.request("POST", "/interaction", body, function(ok, status)
+    -- Spec 044: 410 = Karte gibt es nicht mehr: verwerfen, nicht wiederholen. Andere 4xx (außer 408/429)
+    -- ändern sich durch Wiederholen nicht und blockierten sonst den ganzen Puffer.
+    local final = status and status >= 400 and status < 500 and status ~= 408 and status ~= 429
+    if not ok and not final then return fail() end
     success()
     table.remove(Outbox.items, 1)
+    if status == 410 then
+      Outbox.info = "Karte nicht mehr aktuell"
+      if Inbox and Inbox.forget then Inbox.forget(item.card) end
+    elseif not ok then
+      Outbox.info = "nicht gesendet (" .. tostring(status) .. ")"
+    end
     save()
   end)
 end
