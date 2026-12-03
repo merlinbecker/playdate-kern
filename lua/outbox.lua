@@ -3,21 +3,62 @@
 -- Ohne Netz bleibt alles im Puffer; jeder erfolglose Versuch verlängert die Pause (2 s bis 60 s).
 -- Gesendet wird im Hintergrund, höchstens eine Anfrage gleichzeitig, nie während der Aufnahme.
 -- Doppelte Uploads erkennt der Server an der Aufnahme-ID (GET /rec/{id}, done idempotent).
+-- Spec 047: Eine Aufnahme geht am Stück als Chunk 0 (bis SINGLE_MAX, Server CHUNK_MAX 512 KB), dann done
+-- mit chunks = 1. Die Chunkgröße steht je Eintrag in size; Einträge aus älteren Versionen (8 KB ohne
+-- size, 32 KB) laden unverändert weiter. Antwortet ein alter Server bzw. eine alte Frontdoor mit 413,
+-- teilt die App den Eintrag in 32-KB-Chunks und gleicht neu ab. Dauer, Zahl der Chunks und Größe gehen
+-- als Diagnose client im done mit (wie beim R1, server/main.py client_diag).
+-- Gelöscht werden rec/<id>.raw und der Eintrag erst nach einem done mit 2xx. Fehlschläge wiederholt
+-- update() mit wachsender Pause; der Eintrag steht im datastore und überlebt einen Neustart.
+-- Für das Fenster „Senden“ meldet Outbox.status(id) die Phase der Aufnahme (connect, send, confirm,
+-- done, later, queued).
 
 Outbox = { items = {}, retryAt = 0, backoff = 2, info = "" }
 
-local CHUNK <const> = 8 * 1024
+local SINGLE_MAX <const> = 512 * 1024
+local FALLBACK_CHUNK <const> = 32 * 1024
+local LEGACY_CHUNK <const> = 8 * 1024
+
+local upload = {}   -- Aufnahme-ID → {started, fails} (nur im Speicher, für die Diagnose)
+local phases = {}   -- Aufnahme-ID → {state, at, bytes} (nur im Speicher, für das Fenster)
+
+local function now() return playdate.getCurrentTimeMilliseconds() end
+
+local function phase(id, state, bytes)
+  phases[id] = { state = state, at = now(), bytes = bytes }
+end
+
+local function chunkSize(item) return item.size or LEGACY_CHUNK end
 
 local function save() playdate.datastore.write(Outbox.items, "outbox") end
 
+-- Nach dem Start: Stand beim Server immer neu abfragen (next = nil), er kann sich geändert haben
 function Outbox.load()
   Outbox.items = playdate.datastore.read("outbox") or {}
+  for _, it in ipairs(Outbox.items) do
+    if it.kind == "rec" then it.next = nil end
+  end
 end
 
 function Outbox.addRecording(id, bytes, rate)
-  local chunks = math.max(1, math.ceil(bytes / CHUNK))
-  table.insert(Outbox.items, { kind = "rec", id = id, chunks = chunks, rate = rate, next = nil, bytes = bytes })
+  local size = math.min(math.max(bytes, 1), SINGLE_MAX)
+  local chunks = math.max(1, math.ceil(bytes / size))
+  table.insert(Outbox.items, { kind = "rec", id = id, chunks = chunks, rate = rate, next = nil, bytes = bytes, size = size })
+  phase(id, "queued", bytes)
   save()
+end
+
+-- Steht diese Aufnahme schon im Puffer? (Wiederherstellung nach einem Absturz, recorder.lua)
+function Outbox.has(id)
+  for _, it in ipairs(Outbox.items) do
+    if it.kind == "rec" and it.id == id then return true end
+  end
+  return false
+end
+
+-- Phase einer Aufnahme für das Fenster: {state, at, bytes} oder nil
+function Outbox.status(id)
+  return id and phases[id] or nil
 end
 
 function Outbox.addChoice(cardId, value)
@@ -45,6 +86,14 @@ end
 
 function Outbox.pending() return #Outbox.items end
 
+-- Wartet eine Aufnahme im Puffer? (Spec 047: dann fragt die Inbox seltener)
+function Outbox.hasRecording()
+  for _, it in ipairs(Outbox.items) do
+    if it.kind == "rec" then return true end
+  end
+  return false
+end
+
 -- Wartende Aufnahmen im Puffer (ohne die gerade laufende)
 function Outbox.waiting()
   local n = 0
@@ -58,11 +107,15 @@ end
 function Outbox.progress()
   local it = Outbox.items[1]
   if not Outbox.sending or not it or it.kind ~= "rec" then return nil end
-  local total = it.bytes or it.chunks * CHUNK
-  return math.min(total, (it.next or 0) * CHUNK), total
+  local size = chunkSize(it)
+  local total = it.bytes or it.chunks * size
+  return math.min(total, (it.next or 0) * size), total
 end
 
 local function fail()
+  local it = Outbox.items[1]
+  if it and upload[it.id] then upload[it.id].fails = upload[it.id].fails + 1 end
+  if it and it.kind == "rec" then phase(it.id, "later", it.bytes) end
   Outbox.sending = false
   Outbox.retryAt = playdate.getCurrentTimeMilliseconds() + Outbox.backoff * 1000
   Outbox.backoff = math.min(Outbox.backoff * 2, 60)
@@ -74,18 +127,51 @@ local function success()
   Outbox.info = ""
 end
 
-local function readChunk(id, n)
+local function readChunk(id, n, size)
   local f = playdate.file.open("rec/" .. id .. ".raw", playdate.file.kFileRead)
   if not f then return nil end
-  f:seek(n * CHUNK)
-  local d = f:read(CHUNK)
+  f:seek(n * size)
+  local d = f:read(size)
   f:close()
   return d
 end
 
+-- Diagnose für done: Dauer seit dem ersten Schritt in diesem Lauf, Chunks, KB, Chunkgröße, Fehlversuche
+local function diag(item)
+  local u = upload[item.id]
+  local d = { chunks = item.chunks, kb = math.ceil((item.bytes or 0) / 1024), chunk_kb = chunkSize(item) // 1024 }
+  if u then
+    d.up_ms = playdate.getCurrentTimeMilliseconds() - u.started
+    d.fails = u.fails
+  end
+  return d
+end
+
+-- Aufnahme ist fertig beim Server: Datei und Eintrag weg
+local function confirmed(item)
+  playdate.file.delete("rec/" .. item.id .. ".raw")
+  upload[item.id] = nil
+  phase(item.id, "done", item.bytes)
+  table.remove(Outbox.items, 1)
+  Outbox.sending = false
+  Outbox.info = "gesendet"
+  save()
+end
+
 local function stepRecording(item)
+  if not upload[item.id] then upload[item.id] = { started = playdate.getCurrentTimeMilliseconds(), fails = 0 } end
+  if not playdate.file.exists("rec/" .. item.id .. ".raw") then
+    -- Datei fehlt (gelöscht oder nie fertig geschrieben): nichts mehr zu senden, Puffer nicht blockieren
+    table.remove(Outbox.items, 1)
+    phases[item.id], upload[item.id] = nil, nil
+    Outbox.sending = false
+    Outbox.info = "Aufnahme fehlt"
+    save()
+    return
+  end
   if item.next == nil then
     -- Server fragen, welche Chunks er schon hat (Wiederaufnahme)
+    phase(item.id, "connect", item.bytes)
     Net.request("GET", "/rec/" .. item.id, nil, function(ok, _, body)
       if not ok then return fail() end
       success()
@@ -102,25 +188,37 @@ local function stepRecording(item)
     end)
   elseif item.next < item.chunks then
     local n = item.next
+    local data = readChunk(item.id, n, chunkSize(item)) or ""
     Outbox.sending = true
-    Net.request("PUT", "/rec/" .. item.id .. "/chunk/" .. n, readChunk(item.id, n), function(ok)
+    phase(item.id, "send", item.bytes)
+    phases[item.id].body = #data
+    Net.request("PUT", "/rec/" .. item.id .. "/chunk/" .. n, data, function(ok, status)
+      if status == 413 and chunkSize(item) > FALLBACK_CHUNK then
+        -- alter Server bzw. alte Frontdoor (64 KB): in kleinere Chunks teilen und neu abgleichen
+        item.size = FALLBACK_CHUNK
+        item.chunks = math.max(1, math.ceil((item.bytes or 0) / FALLBACK_CHUNK))
+        item.next = nil
+        Outbox.sending = false
+        save()
+        return
+      end
       if not ok then return fail() end
       success()
       item.next = n + 1
       save()
     end)
   else
-    local meta = json.encode({ rate = item.rate, chunks = item.chunks, signed = Config.signed })
+    local meta = json.encode({ rate = item.rate, chunks = item.chunks, signed = Config.signed, client = diag(item) })
+    phase(item.id, "confirm", item.bytes)
     Net.request("POST", "/rec/" .. item.id .. "/done", meta, function(ok, status)
-      if not ok and status ~= 409 then return fail() end
-      success()
-      if status == 409 then item.next = nil else -- Server fehlt etwas: neu abgleichen
-        playdate.file.delete("rec/" .. item.id .. ".raw")
-        table.remove(Outbox.items, 1)
-        Outbox.sending = false
-        Outbox.info = "gesendet"
+      if ok then success(); return confirmed(item) end
+      if status == 409 then   -- Server fehlt etwas: neu abgleichen, Datei bleibt
+        success()
+        item.next = nil
+        save()
+        return
       end
-      save()
+      fail()                  -- alles andere: Datei und Eintrag bleiben, später neu versuchen
     end)
   end
 end

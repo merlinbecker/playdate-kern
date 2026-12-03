@@ -1,5 +1,10 @@
 -- Aufnahme und Downsampling. Ergebnis: rec/<id>.raw (8 Bit mono, ca. 8,8 kHz)
+-- Spec 047: Downsampling mittelt je step aufeinanderfolgende Samples (Kastenfilter als einfacher
+-- Tiefpass gegen Aliasing) statt nur jedes step-te zu nehmen. Format der Ausgabe bleibt gleich:
+-- 8 Bit wie im WAV (unsigned nach WAV-Spezifikation, signed nur mit Config.signed).
+-- Pegel für die Anzeige über micinput.getLevel (startListening während der Aufnahme).
 local snd <const> = playdate.sound
+local byte <const> = string.byte
 
 Recorder = { recording = false, processing = nil, startedAt = 0, stopAt = nil }
 local STOP_GRACE_MS <const> = 2000   -- kommt der Callback nach stopRecording nicht, selbst abschließen
@@ -18,6 +23,56 @@ function Recorder.start()
   snd.micinput.recordToSample(buffer, function(sample)
     Recorder.finish(sample)
   end)
+  -- Pegel überwachen (SDK: startListening); ohne Erfolg bleibt die Anzeige bei 0
+  if snd.micinput.startListening then pcall(snd.micinput.startListening) end
+end
+
+-- Pegel 0..1 während der Aufnahme
+function Recorder.level()
+  if not Recorder.recording or not snd.micinput.getLevel then return 0 end
+  local ok, v = pcall(snd.micinput.getLevel)
+  if not ok or type(v) ~= "number" then return 0 end
+  return math.max(0, math.min(1, v))
+end
+
+-- step Bytes ab Stelle i mitteln (Bytes im Format des WAV). Unsigned: Mittel der Bytes direkt
+-- (linear, gleiche Mitte 128). Signed: Zweierkomplement auswerten, mitteln, wieder als Byte.
+-- Gerundet wird zur nächsten ganzen Zahl (Hälfte nach oben).
+local function average(data, i, step, signed)
+  local sum = 0
+  if signed then
+    for k = i, i + step - 1 do
+      local b = byte(data, k)
+      sum = sum + (b > 127 and b - 256 or b)
+    end
+    return ((sum * 2 + step) // (2 * step)) & 0xFF
+  end
+  if step == 5 then
+    local a, b, c, d, e = byte(data, i, i + 4)
+    return (a + b + c + d + e + 2) // 5
+  end
+  for k = i, i + step - 1 do sum = sum + byte(data, k) end
+  return (sum * 2 + step) // (2 * step)
+end
+
+-- Rohdaten eines WAV ab Stelle first auf jedes step-te Sample herunterrechnen (gemittelt).
+-- emit(Liste von Bytes) bekommt Stapel zu höchstens 1000; nach jedem 2. Stapel yield (Coroutine).
+function Recorder.downsample(data, first, step, signed, emit, yield)
+  local batch, count = {}, 0
+  for i = first, #data - step + 1, step do
+    batch[#batch + 1] = average(data, i, step, signed)
+    if #batch == 1000 then
+      emit(batch)
+      count = count + #batch
+      batch = {}
+      if yield and count % 2000 == 0 then yield() end
+    end
+  end
+  if #batch > 0 then
+    emit(batch)
+    count = count + #batch
+  end
+  return count
 end
 
 function Recorder.stop()
@@ -32,35 +87,63 @@ function Recorder.finish(sample)
   if not Recorder.recording then return end   -- schon vom Wächter abgeschlossen
   Recorder.recording = false
   Recorder.stopAt = nil
+  if snd.micinput.stopListening then pcall(snd.micinput.stopListening) end
   local id = newId()
+  Recorder.lastId = id
   playdate.file.mkdir("rec")
+  sample:save("rec/" .. id .. ".wav")
+  Recorder.process(id)
+end
+
+-- WAV rec/<id>.wav → rec/<id>.raw, dann in den Puffer. Erst danach fällt das WAV weg; bricht die App
+-- vorher ab, findet Recorder.recover() das WAV beim nächsten Start wieder.
+function Recorder.process(id)
   local wavPath = "rec/" .. id .. ".wav"
-  sample:save(wavPath)
   Recorder.processing = coroutine.create(function()
     local f = playdate.file.open(wavPath, playdate.file.kFileRead)
     local size = playdate.file.getSize(wavPath)
     local data = f:read(size)
     f:close()
     local out = playdate.file.open("rec/" .. id .. ".raw", playdate.file.kFileWrite)
-    local step, batch, count = Config.step, {}, 0
+    local step = Config.step
     -- Annahme: Standard-WAV-Header mit 44 Byte. Auf Hardware prüfen!
-    for i = 45, #data, step do
-      batch[#batch + 1] = string.byte(data, i)
-      if #batch == 1000 then
-        out:write(string.char(table.unpack(batch)))
-        count = count + #batch
-        batch = {}
-        if count % 8000 == 0 then coroutine.yield() end
+    local count = Recorder.downsample(data, 45, step, Config.signed,
+      function(batch) out:write(string.char(table.unpack(batch))) end, coroutine.yield)
+    out:close()
+    Outbox.addRecording(id, count, math.floor(44100 / step))
+    playdate.file.delete(wavPath)
+  end)
+end
+
+-- Spec 047: Nach einem Absturz liegengebliebene Aufnahmen retten. Beim Start aufrufen (nach Outbox.load):
+-- ein WAV ohne Puffer-Eintrag wird neu verarbeitet, ein fertiges RAW ohne Eintrag in den Puffer gestellt.
+-- Rückgabe: Zahl der geretteten Aufnahmen.
+function Recorder.recover()
+  if not playdate.file.listFiles then return 0 end
+  local files = playdate.file.listFiles("rec") or {}
+  local present, n = {}, 0
+  for _, name in ipairs(files) do present[name] = true end
+  for _, name in ipairs(files) do
+    local id, ext = name:match("^([%w]+)%.(%a+)$")
+    if id and ext == "wav" and Outbox.has(id) then
+      playdate.file.delete("rec/" .. name)               -- RAW ist schon im Puffer, WAV nur übrig
+    elseif id and not Outbox.has(id) then
+      if ext == "wav" and not Recorder.processing then
+        playdate.file.delete("rec/" .. id .. ".raw")   -- halb geschrieben: neu erzeugen
+        Recorder.process(id)
+        n = n + 1
+      elseif ext == "raw" and not present[id .. ".wav"] then
+        local bytes = playdate.file.getSize("rec/" .. id .. ".raw") or 0
+        if bytes > 0 then
+          Outbox.addRecording(id, bytes, math.floor(44100 / Config.step))
+          n = n + 1
+        else
+          playdate.file.delete("rec/" .. id .. ".raw")
+        end
       end
     end
-    if #batch > 0 then
-      out:write(string.char(table.unpack(batch)))
-      count = count + #batch
-    end
-    out:close()
-    playdate.file.delete(wavPath)
-    Outbox.addRecording(id, count, math.floor(44100 / step))
-  end)
+  end
+  return n
 end
 
 function Recorder.update()
