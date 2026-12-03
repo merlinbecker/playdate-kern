@@ -90,14 +90,15 @@ function Recorder.finish(sample)
   if snd.micinput.stopListening then pcall(snd.micinput.stopListening) end
   local id = newId()
   Recorder.lastId = id
+  Recorder.endedAt = playdate.getCurrentTimeMilliseconds()   -- Spec 048: post_ms ab hier
   playdate.file.mkdir("rec")
   sample:save("rec/" .. id .. ".wav")
-  Recorder.process(id)
+  Recorder.process(id, Recorder.endedAt)
 end
 
 -- WAV rec/<id>.wav → rec/<id>.raw, dann in den Puffer. Erst danach fällt das WAV weg; bricht die App
 -- vorher ab, findet Recorder.recover() das WAV beim nächsten Start wieder.
-function Recorder.process(id)
+function Recorder.process(id, endedAt)
   local wavPath = "rec/" .. id .. ".wav"
   Recorder.processing = coroutine.create(function()
     local f = playdate.file.open(wavPath, playdate.file.kFileRead)
@@ -110,7 +111,7 @@ function Recorder.process(id)
     local count = Recorder.downsample(data, 45, step, Config.signed,
       function(batch) out:write(string.char(table.unpack(batch))) end, coroutine.yield)
     out:close()
-    Outbox.addRecording(id, count, math.floor(44100 / step))
+    Outbox.addRecording(id, count, math.floor(44100 / step), endedAt)
     playdate.file.delete(wavPath)
   end)
 end

@@ -9,6 +9,7 @@ Config = {
   maxRecordSeconds = 30,
   step = 5,                -- Downsampling: je 5 Samples gemittelt (44,1 kHz -> 8,8 kHz, Spec 047)
   signed = false,          -- true, falls das WAV des Playdate signed 8 Bit liefert
+  uploadTcp = false,       -- Spec 048: Aufnahme über die TCP-API senden (echter Fortschritt), Standard HTTP
 }
 
 Settings = { overlay = false, overlayError = nil }
@@ -75,6 +76,7 @@ local function apply()
   Config.port = stored.port and math.floor(stored.port) or nil
   Config.ssl = stored.ssl ~= false
   Config.token, Config.device, Config.name = stored.token, stored.geraet, stored.name
+  Config.uploadTcp = stored.uploadTcp == true
   if overlay then
     for k, v in pairs(overlay) do Config[k] = v end
   end
@@ -93,13 +95,21 @@ function Settings.hasServer() return type(Config.server) == "string" and Config.
 function Settings.paired() return Settings.hasServer() and type(Config.token) == "string" and Config.token ~= "" end
 
 function Settings.setServer(addr)
-  stored = { host = addr.host, port = addr.port, ssl = addr.ssl }   -- neuer Server: alter Schlüssel gilt nicht
+  -- neuer Server: alter Schlüssel gilt nicht; der Upload-Weg (Spec 048) bleibt
+  stored = { host = addr.host, port = addr.port, ssl = addr.ssl, uploadTcp = stored.uploadTcp }
   save()
   apply()
 end
 
 function Settings.setKey(key, device, name)
   stored.token, stored.geraet, stored.name = key, device, name
+  save()
+  apply()
+end
+
+-- Spec 048: Upload über TCP (true) oder HTTP (false), im Spielspeicher
+function Settings.setUploadTcp(on)
+  stored.uploadTcp = on and true or nil
   save()
   apply()
 end
