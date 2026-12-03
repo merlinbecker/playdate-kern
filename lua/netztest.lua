@@ -7,6 +7,9 @@
 --   5. HTTP herunter: GET /rec/probe?n=65536
 --   6–7. TCP-API (nettcp.lua, je eine neue Verbindung mit TLS): PUT 32 und 128 KB; Aufbau = Zeit bis zum
 --        open-Callback, Übertragung = open bis getSentBytesPending() == 0
+--   8. C-Teil (Spec 049, opusrec.nettest über Opus.netTest): PUT 128 KB über die TCP-API des C-SDK; Aufbau
+--      und Übertragung getrennt. Fehlt der C-Teil, steht „ohne C“ im Fenster. Diagnose als eigene Zeile
+--      {why = "netztest_c", c_conn, c_send, c_resp, c_kbps (kbit/s), c_bytes, c_status} über Opus.
 -- Abgeleitet: HTTP netto = (128 KB − 8 KB) / (ms128 − ms8), also ohne den festen Aufwand je Anfrage;
 -- fester Aufwand http_fix = ms8 − 8 KB / netto. TCP netto = 128 KB / Sendezeit.
 -- Am Ende zwei Zeilen an POST /rec/diag (je höchstens 8 Schlüssel, KB/s × 10 bzw. ms, −1 = gescheitert):
@@ -30,6 +33,7 @@ local STEPS <const> = {
   { key = "down64",    kind = "get", n = 64 * KB },
   { key = "tcp32",     kind = "tcp", n = 32 * KB },
   { key = "tcp128",    kind = "tcp", n = 128 * KB },
+  { key = "c128",      kind = "c",   n = 128 * KB },   -- Spec 049
 }
 Netztest.STEPS = STEPS
 
@@ -102,6 +106,11 @@ function Netztest.derive()
   local t = ok("tcp128")
   d.tcp_conn = (t and t.info and t.info.conn_ms) or -1
   d.tcp_kbps = (t and t.info and t.info.send_ms) and Netztest.rate(t.bytes, t.info.send_ms) or -1
+  -- Spec 049: C-Netztest (−2 = kein C-Teil)
+  local cr = result("c128")
+  d.c_conn = (cr and cr.ok and cr.info.conn_ms) or (cr and cr.info and cr.info.none and -2) or -1
+  d.c128 = (cr and cr.ok and Netztest.rate(cr.bytes, math.max(cr.info.send_ms, 1)))
+           or (cr and cr.info and cr.info.none and -2) or -1
   d.weg = Config.uploadTcp and "tcp" or "http"
   return d
 end
@@ -145,6 +154,16 @@ local function launch(i)
     if ok and s.kind == "get" and bytes < s.n then ok = false end
     record(i, ok, ms, status, bytes, info)
   end
+  if s.kind == "c" then   -- Spec 049: über den C-Teil; Opus.pollNetTest liefert das Ergebnis
+    local ok, err = Opus.netTest(s.n, function(r)
+      if myRun ~= run then return end
+      local good = r.c_kbps ~= nil
+      record(i, good, (r.c_conn or 0) + (r.c_send or 0), r.c_status, s.n,
+             { conn_ms = r.c_conn, send_ms = r.c_send })
+    end)
+    if ok then waiting = true else record(i, false, 0, 0, 0, { none = err == "kein_c" }) end
+    return
+  end
   if s.fresh then Net.drop() end
   local started
   if s.kind == "put" then
@@ -164,6 +183,7 @@ function Netztest.update()
     wlan.done = true
     record(1, false, now() - wlan.started, 0, 0)
   end
+  if Netztest.running and Opus then Opus.pollNetTest() end   -- Spec 049: C-Netztest läuft ohne Net
   if Net.busy then return end
   if Netztest.running then
     if not waiting and Netztest.step <= #STEPS then launch(Netztest.step) end
@@ -186,7 +206,8 @@ local function row(label, v)
 end
 
 local function kbps(v) return v < 0 and "Fehler" or string.format("%d.%d KB/s", v // 10, v % 10) end
-local function ms(v) return v < 0 and "Fehler" or string.format("%d ms", v) end
+local function ms(v) return v == -2 and "ohne C" or v < 0 and "Fehler" or string.format("%d ms", v) end
+local function ckbps(v) return v == -2 and "ohne C" or kbps(v) end
 
 -- Zeilen des Fensters: je Zeile {Bezeichnung, Schlüssel der Ableitung, Format, Schritt, der sie liefert}
 local ROWS <const> = {
@@ -199,6 +220,7 @@ local ROWS <const> = {
   { "TCP+TLS Aufbau", "tcp_conn",  ms,   8 },
   { "TCP ↑ 128 KB",   "tcp128",    kbps, 8 },
   { "TCP netto",      "tcp_kbps",  kbps, 8 },
+  { "C ↑ 128 KB",     "c128",      ckbps, 9 },   -- Spec 049: TCP über den C-Teil
 }
 
 -- Inhalt des Fensters (View.recRaster mit lines)

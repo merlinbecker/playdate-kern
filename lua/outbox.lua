@@ -19,8 +19,8 @@
 -- * Reihenfolge: Interaktionen zuerst (untereinander FIFO), dann Aufnahmen, die neueste zuerst; ältere
 --   (auch angefangene) danach. Angefangene setzen nach dem Abgleich mit dem Server fort.
 -- * Pause höchstens 20 s, vor jedem neuen Versuch Net.wake() (WLAN nach 30 s Leerlauf aus).
--- * Messung je Anfrage (Bytes, ms, Status, Fehler); je Aufnahme im client des done: up_ms, kb, req, fails,
---   kbps (KB/s × 10), conn_ms (erste Anfrage dieses Laufs, bei TCP die Zeit bis open), weg und post_ms
+-- * Messung je Anfrage (Bytes, ms, Status, Fehler); je Aufnahme im client des done: up_ms, req, codec
+--   (Spec 049: opus|pcm, bei pcm dazu grund; dafür entfallen kb und fails, siehe diag), kbps (KB/s × 10), conn_ms (erste Anfrage dieses Laufs, bei TCP die Zeit bis open), weg und post_ms
 --   (Ende der Aufnahme bis bestätigt, nur im selben App-Lauf). chunks steht schon im done selbst.
 -- * Alle offenen Aufnahmen gehen über dieselbe gehaltene Verbindung; ist keine mehr übrig, hält
 --   Net.hold() sie noch 60 s. Solange eine Aufnahme senden will (keine Pause), fragt die Inbox nicht
@@ -63,11 +63,14 @@ function Outbox.load()
   end
 end
 
-function Outbox.addRecording(id, bytes, rate, endedAt)
+-- extra (Spec 049): format ("opus" für PDOP), codec und grund für die Diagnose im done
+function Outbox.addRecording(id, bytes, rate, endedAt, extra)
   ended[id] = endedAt
   local size = math.min(math.max(bytes, 1), SINGLE_MAX)
   local chunks = math.max(1, math.ceil(bytes / size))
-  table.insert(Outbox.items, { kind = "rec", id = id, chunks = chunks, rate = rate, next = nil, bytes = bytes, size = size })
+  local item = { kind = "rec", id = id, chunks = chunks, rate = rate, next = nil, bytes = bytes, size = size }
+  for k, v in pairs(extra or {}) do item[k] = v end
+  table.insert(Outbox.items, item)
   phase(id, "queued", bytes)
   save()
 end
@@ -247,11 +250,12 @@ end
 -- Diagnose für done (client, höchstens 8 Schlüssel, nur Zahlen und kurze Texte)
 local function diag(item)
   local u = upload[item.id]
-  local d = { kb = math.ceil(totalBytes(item) / 1024) }
+  -- Spec 049: codec (und bei pcm grund) statt kb und fails, damit es höchstens 8 Schlüssel bleiben. Die Größe
+  -- kennt der Server, jeder Fehlversuch geht schon als eigene /rec/diag-Zeile (upload_fail) hinaus.
+  local d = { codec = item.codec, grund = item.grund }
   if ended[item.id] then d.post_ms = now() - ended[item.id] end
   if u then
     d.up_ms = now() - u.started
-    d.fails = u.fails
     d.req = u.req
     if u.upMs > 0 then d.kbps = (u.upBytes * 10000) // (1024 * u.upMs) end
     d.conn_ms = u.connMs
@@ -269,7 +273,7 @@ local function confirmed(item)
   removeItem(item)
   if not Outbox.hasRecording() and Net.hold then Net.hold() end   -- Puffer leer: Verbindung noch 60 s halten
   Outbox.sending, Outbox.active = false, nil
-  Outbox.info = "gesendet"
+  Outbox.info = item.codec == "pcm" and "ohne Opus gesendet" or "gesendet"   -- Spec 049: Rückfall sichtbar
   save()
 end
 
@@ -355,7 +359,8 @@ local function stepRecording(item)
   elseif item.next < item.chunks then
     sendChunk(item, item.next)
   else
-    local meta = json.encode({ rate = item.rate, chunks = item.chunks, signed = Config.signed, client = diag(item) })
+    local meta = json.encode({ format = item.format, rate = item.rate, chunks = item.chunks, signed = Config.signed,
+                               client = diag(item) })
     phase(item.id, "confirm", item.bytes)
     Net.request("POST", "/rec/" .. item.id .. "/done", meta, function(ok, status)
       if ok then success(); return confirmed(item) end

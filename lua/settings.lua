@@ -6,7 +6,12 @@
 Config = {
   server = nil, port = nil, ssl = true, token = nil, device = nil, name = nil,
   pollSeconds = 5,         -- Abstand der Inbox-Abfragen
-  maxRecordSeconds = 30,
+  maxRecordSeconds = 30,   -- PCM-Rückfall (Puffer ganz im Speicher)
+  opusMaxSeconds = 120,    -- Spec 049: Opus-Aufnahme bis 2 Minuten, Ton nach jeder Minute
+  opusBitrate = 12000,     -- Wideband 16 kHz, 12 kbit/s
+  opusNarrowband = false,  -- true: Narrowband mit opusBitrateNarrow (Schalter nur über config.lua)
+  opusBitrateNarrow = 8000,
+  opusComplexity = 1,      -- 0..2 auf dem Gerät messen (opusrec.status: µs je Rahmen)
   step = 5,                -- Downsampling: je 5 Samples gemittelt (44,1 kHz -> 8,8 kHz, Spec 047)
   signed = false,          -- true, falls das WAV des Playdate signed 8 Bit liefert
   uploadTcp = false,       -- Spec 048: Aufnahme über die TCP-API senden (echter Fortschritt), Standard HTTP
