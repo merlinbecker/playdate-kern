@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# CI-Prüfung des Opus-Kerns unter Linux (Spec 049, Workflow pdx-build.yml, Job opus-linux).
+# CI-Prüfung des Opus-Kerns unter Linux (Spec 049, in Pocket Concierge: Workflow pdx-build.yml, Job opus-linux).
 #   ci-check.sh <Arbeitsordner> <python mit numpy>
-# Erwartet: playdate/c/test/build/opusrec_test, espeak-ng, libopus0. Schreibt den Bericht nach
+# Erwartet: <kern>/c/test/build/opusrec_test, espeak-ng, libopus0. Schreibt den Bericht nach
 # $GITHUB_STEP_SUMMARY (ohne CI nach stdout). Exit 1, wenn eine Grenze verletzt ist.
 set -euo pipefail
 work="$1"

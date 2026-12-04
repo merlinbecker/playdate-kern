@@ -1,6 +1,6 @@
 # libopus-Quellen und Optionen für Gerät (../Makefile) und Linux-Prüfstand (test/Makefile), Spec 049.
 # libopus liegt nicht im Repo: die CI lädt opus-1.5.2.tar.gz (gepinnt, SHA-256 geprüft) nach
-# playdate/c/third_party/ (siehe .github/workflows/pdx-build.yml und playdate/README.md).
+# <kern>/c/third_party/ (siehe README.md des Kerns).
 #
 # Optionen:
 #   FIXED_POINT                Festkomma (Cortex-M7 hat nur eine float-FPU, Festkomma ist der

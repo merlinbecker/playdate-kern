@@ -1,0 +1,4 @@
+# Kern (Spec 053): libopus lädt der Build der App, Ergebnisse entstehen beim Bauen
+c/third_party/
+c/build/
+c/test/build/

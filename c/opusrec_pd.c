@@ -1,7 +1,7 @@
 /*
- * Pocket Concierge, C-Teil der Playdate-App (Spec 049): Opus-Aufnahme und C-Netztest.
+ * Kern der Playdate-Apps, C-Teil (Spec 049, seit Spec 053 im Kern): Opus-Aufnahme und C-Netztest.
  *
- * Gemischtes Projekt: main.lua bleibt das Spiel, dieser Teil erweitert nur die Lua-Laufzeit
+ * Gemischtes Projekt: main.lua der App bleibt das Spiel, dieser Teil erweitert nur die Lua-Laufzeit
  * (kEventInitLua, vor dem Laden von main.lua) um die Tabelle `opusrec`:
  *
  *   opusrec.available()                          → true, Version von libopus
@@ -25,6 +25,10 @@
  * nur in den Ring (orc_push). Kodiert wird in opusrec.update() aus playdate.update(), nie im
  * Audio-Thread. Erlaubnis: In C gibt es keinen pausierenden Dialog; die Lua-Seite ruft vorher
  * playdate.sound.micinput.requestAccess() im update-Kontext, hier prüft requestMicAccess nur noch.
+ *
+ * Einstieg (Spec 053): kern_opusrec_event() erledigt alles, was der Kern beim Start und beim Beenden
+ * braucht. Ohne eigenen C-Code nutzt eine App den eventHandler unten. Hat sie eigenen C-Code, baut sie mit
+ * -DKERN_APP_EVENTHANDLER und ruft kern_opusrec_event() aus ihrem eigenen eventHandler auf.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +36,7 @@
 #include "pd_api.h"
 #include "opus.h"
 #include "opusrec_core.h"
+#include "opusrec_pd.h"
 
 #define PUMP_BUDGET 8          /* Rahmen (je 20 ms) höchstens je update */
 
@@ -470,10 +475,7 @@ static const lua_reg functions[] = {
 	{ NULL, NULL }
 };
 
-#ifdef _WINDLL
-__declspec(dllexport)
-#endif
-int eventHandler(PlaydateAPI *playdate, PDSystemEvent event, uint32_t arg)
+int kern_opusrec_event(PlaydateAPI *playdate, PDSystemEvent event, uint32_t arg)
 {
 	(void)arg;
 	if (event == kEventInitLua) {
@@ -490,3 +492,13 @@ int eventHandler(PlaydateAPI *playdate, PDSystemEvent event, uint32_t arg)
 	}
 	return 0;
 }
+
+#ifndef KERN_APP_EVENTHANDLER
+#ifdef _WINDLL
+__declspec(dllexport)
+#endif
+int eventHandler(PlaydateAPI *playdate, PDSystemEvent event, uint32_t arg)
+{
+	return kern_opusrec_event(playdate, event, arg);
+}
+#endif

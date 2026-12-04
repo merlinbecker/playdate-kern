@@ -1,6 +1,6 @@
 # Linux-Prüfstand für den Opus-Kern (Spec 049). Gleicher Kern und gleiche libopus-Optionen wie
 # auf dem Gerät, nur mit dem Host-Compiler.
-#   make -C playdate/c/test OPUS_DIR=<entpacktes opus-1.5.2> [CC=gcc]
+#   make -C <kern>/c/test OPUS_DIR=<entpacktes opus-1.5.2> [CC=gcc]
 # Ergebnis: build/opusrec_test
 
 OPUS_DIR ?= ../third_party/opus-1.5.2

@@ -1,16 +1,19 @@
-# C-Teil der Playdate-App (Spec 049): Opus-Aufnahme und C-Netztest, gebaut mit der Build-
-# Unterstützung des SDK (C_API/buildsupport/common.mk) und arm-none-eabi-gcc.
+# C-Teil des Playdate-Kerns (Spec 049, seit Spec 053 im Kern): Opus-Aufnahme und C-Netztest, gebaut mit
+# der Build-Unterstützung des SDK (C_API/buildsupport/common.mk) und arm-none-eabi-gcc.
 #
-#   make -C playdate/c device-elf PLAYDATE_SDK_PATH=<sdk> [OPUS_DIR=third_party/opus-1.5.2]
+#   make -C <kern>/c device-elf PLAYDATE_SDK_PATH=<sdk> [OPUS_DIR=third_party/opus-1.5.2]
+#                               [APP_SRC="<eigene .c>" APP_DEFS=-DKERN_APP_EVENTHANDLER]
 #
-# Ergebnis: playdate/c/build/pdex.elf. Die CI kopiert es nach playdate/source/pdex.elf; pdc macht
-# daraus pdex.bin im .pdx. (Das Ziel device_bin aus common.mk erwartet einen Ordner "Source" und
-# baut auch den Simulator-Teil; beides brauchen wir nicht.)
+# Ergebnis: <kern>/c/build/pdex.elf. Die App kopiert es nach source/pdex.elf; pdc macht daraus pdex.bin
+# im .pdx. (Das Ziel device_bin aus common.mk erwartet einen Ordner "Source" und baut auch den
+# Simulator-Teil; beides brauchen wir nicht.)
+# APP_SRC: zusätzliche C-Quellen der App (Pfade relativ zu diesem Ordner oder absolut). Mit eigenem
+# eventHandler APP_DEFS=-DKERN_APP_EVENTHANDLER setzen und darin kern_opusrec_event() aufrufen.
 
-HEAP_SIZE  = 8388208
-STACK_SIZE = 61800
+HEAP_SIZE  ?= 8388208
+STACK_SIZE ?= 61800
 
-PRODUCT = PocketConcierge.pdx
+PRODUCT ?= Kern.pdx
 
 SDK = ${PLAYDATE_SDK_PATH}
 ifeq ($(SDK),)
@@ -20,9 +23,9 @@ endif
 OPUS_DIR ?= third_party/opus-1.5.2
 include opus.mk
 
-SRC = main.c opusrec_core.c $(OPUS_SRC)
+SRC = opusrec_pd.c opusrec_core.c $(APP_SRC) $(OPUS_SRC)
 UINCDIR = $(OPUS_INC)
-UDEFS = $(OPUS_DEFS) -include opusrec_alloc.h
+UDEFS = $(OPUS_DEFS) $(APP_DEFS) -include opusrec_alloc.h
 ULIBS = -lm
 
 include $(SDK)/C_API/buildsupport/common.mk
