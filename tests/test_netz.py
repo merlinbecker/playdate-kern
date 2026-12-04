@@ -417,6 +417,7 @@ def test_watchdog_counts_from_last_received_chunk(env):
     assert g.Net.busy is False and g.GOT[1].ok is False
     last = g.Net.last
     assert last.phase == "fehler" and last.err == "Zeitüberschreitung" and last.got == 5000 and last.status == 200
+    assert last.at == "body"
     assert c.closed == 1
 
 

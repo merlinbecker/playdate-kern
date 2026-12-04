@@ -38,7 +38,8 @@
 --   * Der Wächter zählt ab dem letzten empfangenen Stück (STALL_MS), nicht ab dem Start: Große Antworten
 --     dürfen dauern, solange Daten fließen. Obergrenze je Anfrage MAX_MS.
 --   * Net.info() beschreibt die laufende bzw. letzte Anfrage (Pfad, Phase, Bytes empfangen/erwartet, Status,
---     Dauer, Fehler) für Anzeige und Diagnose. Phasen: verbinden, kopf, body, fertig, fehler.
+--     Dauer, Fehler) für Anzeige und Diagnose. Phasen: verbinden, kopf, body, fertig, fehler; at: die Phase,
+--     in der eine abgeschlossene Anfrage endete (wo sie hing).
 
 Net = { busy = false, enabled = false, lastError = nil, unauthorized = false, opened = 0 }
 
@@ -182,6 +183,7 @@ function Net.request(method, path, body, cb, extra)
   end
   req.drain = drain
   local function snapshot(phase, err)
+    req.at = req.phase                   -- Phase, in der die Anfrage endete (verbinden, kopf, body)
     req.phase, req.err = phase, err
     req.ms = now() - req.started
     Net.last = Net.info(req)
@@ -275,11 +277,11 @@ function Net.update()
 end
 
 -- Zustand einer Anfrage für Anzeige und Diagnose (ohne Argument: die laufende, sonst die letzte):
--- { path, method, phase, got, want, status, ms, err, early }
+-- { path, method, phase, at, got, want, status, ms, err, early }; at: Phase beim Ende (nur abgeschlossene)
 function Net.info(req)
   req = req or current
   if not req then return Net.last end
-  return { path = req.path, method = req.method, phase = req.phase, got = req.got, want = req.want,
+  return { path = req.path, method = req.method, phase = req.phase, at = req.at, got = req.got, want = req.want,
            status = req.status, ms = req.ms or (now() - req.started), err = req.err, early = req.early or false }
 end
 

@@ -18,7 +18,7 @@ Ohne C-Teil, bei Fehler beim Start oder während der Aufnahme nimmt der Kern PCM
 
 Kurze Berichte (höchstens 8 Schlüssel) an `diagPath`: Upload-Fehler höchstens einmal je Minute, Absturz, Netztest. Kein Inhalt der Aufnahme.
 
-`Net.info()` beschreibt die laufende Anfrage, `Net.last` die letzte: Pfad, Phase (`verbinden`, `kopf`, `body`, `fertig`, `fehler`), Bytes empfangen und erwartet, Status, Dauer, Fehler. Apps zeigen das an und schicken es bei Bedarf selbst an `diagPath` (Spec 002).
+`Net.info()` beschreibt die laufende Anfrage, `Net.last` die letzte: Pfad, Phase (`verbinden`, `kopf`, `body`, `fertig`, `fehler`, dazu `at`: wo sie endete), Bytes empfangen und erwartet, Status, Dauer, Fehler. Apps zeigen das an und schicken es bei Bedarf selbst an `diagPath` (Spec 002).
 
 ## Empfang
 

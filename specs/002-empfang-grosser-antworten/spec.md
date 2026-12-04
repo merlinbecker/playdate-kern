@@ -19,7 +19,7 @@ Betroffene arc42-Kapitel: 6 (Laufzeit: Anfrage), 8 (Netz), 11 (Risiken).
 1. **Lesen je Frame.** `Net.update` holt jeden Frame ab, was `getBytesAvailable` meldet, nicht nur im Request-Callback.
 2. **Ende über die Länge.** Ist die Länge bekannt (`Content-Length`, sonst `getProgress`) und ganz empfangen, gilt die Anfrage nach `FINISH_GRACE_MS` (1 s) auch ohne Abschluss-Callback als fertig. `Net.early` zählt das. Die Verbindung wird danach verworfen, weil ein verspäteter Callback des SDK sonst die nächste Anfrage auf derselben Verbindung leer beenden würde. Kommt der Callback (Normalfall), bleibt die Verbindung offen (Keep-alive wie bisher).
 3. **Wächter ab letztem Stück.** `WATCHDOG_MS` (60 s) zählt ab dem letzten empfangenen Byte (vor dem ersten: ab Start). Große Antworten dürfen dauern, solange Daten fließen. Obergrenze je Anfrage `MAX_MS` (10 min). Die Lesezeit des SDK bleibt 30 s.
-4. **`Net.info()`.** Laufende bzw. letzte Anfrage als Tabelle: `path, method, phase, got, want, status, ms, err, early`; Phasen `verbinden`, `kopf`, `body`, `fertig`, `fehler`. `Net.last` hält die letzte abgeschlossene. Die App zeigt das an und schickt es als Diagnose an den Server.
+4. **`Net.info()`.** Laufende bzw. letzte Anfrage als Tabelle: `path, method, phase, at, got, want, status, ms, err, early` (`at`: Phase, in der eine abgeschlossene Anfrage endete); Phasen `verbinden`, `kopf`, `body`, `fertig`, `fehler`. `Net.last` hält die letzte abgeschlossene. Die App zeigt das an und schickt es als Diagnose an den Server.
 
 ## Annahmen
 
