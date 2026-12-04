@@ -29,6 +29,11 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends default-jre-headless graphviz fonts-dejavu-core fontconfig
+      # Nur die öffentliche plantuml.jar (MIT) wird gecacht, nie das Playdate SDK; Maven Central drosselt sonst (429).
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/plantuml
+          key: plantuml-${{ hashFiles('tools/plantuml/plantuml.lock') }}
       - name: plantuml.jar laden und prüfen (Version und SHA-256 aus plantuml.lock)
         run: |
           set -euo pipefail
@@ -36,9 +41,12 @@ jobs:
           url="$(sed -n 's/^PLANTUML_URL=//p' "$lock")"
           sha="$(sed -n 's/^PLANTUML_SHA256=//p' "$lock")"
           [[ $url == https://* && $sha =~ ^[0-9a-f]{64}$ ]] || { echo "::error::plantuml.lock ungültig"; exit 1; }
-          jar="$RUNNER_TEMP/plantuml.jar"
-          curl -fsSL --retry 3 --proto '=https' -o "$jar" "$url"
-          echo "$sha  $jar" | sha256sum -c -
+          mkdir -p ~/.cache/plantuml
+          jar="$HOME/.cache/plantuml/plantuml.jar"
+          if ! { [[ -f $jar ]] && echo "$sha  $jar" | sha256sum -c --quiet -; }; then
+            curl -fsSL --retry 6 --retry-delay 20 --retry-all-errors --proto '=https' -o "$jar" "$url"
+            echo "$sha  $jar" | sha256sum -c -
+          fi
           echo "PLANTUML_JAR=$jar" >> "$GITHUB_ENV"
       - name: Diagramme rendern und prüfen (kein Mermaid, A4 hochkant)
         run: python tools/plantuml/pumldoc.py check --require-render
