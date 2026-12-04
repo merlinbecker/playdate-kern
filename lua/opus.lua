@@ -1,5 +1,6 @@
--- Spec 049: Opus-Aufnahme über den C-Teil (playdate/c, globale Tabelle opusrec), Absturzmarke,
+-- Spec 049: Opus-Aufnahme über den C-Teil (kern/c, globale Tabelle opusrec), Absturzmarke,
 -- Diagnose an /rec/diag und der C-Netztest.
+-- Spec 053: Datastore (opusStore), Pfade (probePath, diagPath) und Version (Kern.version) aus kern.lua.
 --
 -- Opus ist der Standardweg. Rückfall auf die alte PCM-Aufnahme (recorder.lua) nur bei einem echten
 -- Fehler, nie still: Jede Aufnahme meldet im client von done codec = "opus" | "pcm", bei pcm dazu grund:
@@ -15,19 +16,16 @@
 
 Opus = { reports = nil }
 
-local STORE <const> = "opusrec"   -- datastore: {active = id, disabled = Version, reports = {…}}
+-- datastore Kern.config.opusStore (Vorgabe "opusrec"): {active = id, disabled = Version, reports = {…}}
 local state = {}
 local retryAt = 0
 local nettest = nil               -- laufender C-Netztest {bytes, cb}
 
 local function now() return playdate.getCurrentTimeMilliseconds() end
-local function save() playdate.datastore.write(state, STORE) end
+local function save() playdate.datastore.write(state, Kern.config.opusStore) end
 
 -- Version der App (pdxinfo), daran hängt das Abschalten nach einem Absturz
-function Opus.version()
-  local m = playdate.metadata or {}
-  return tostring(m.version or "?") .. "+" .. tostring(m.buildNumber or "?")
-end
+function Opus.version() return Kern.version() end
 
 local function report(r)
   state.reports = state.reports or {}
@@ -37,7 +35,7 @@ end
 
 -- Beim Start (vor Recorder.recover): Absturzmarke auswerten
 function Opus.load()
-  state = playdate.datastore.read(STORE) or {}
+  state = playdate.datastore.read(Kern.config.opusStore) or {}
   local v = Opus.version()
   if state.active then
     local m = playdate.metadata or {}
@@ -77,7 +75,7 @@ end
 -- Übertragung getrennt gemessen; Ergebnis als /rec/diag {why = "netztest_c", …}. cb(result) optional.
 function Opus.netTest(bytes, cb)
   if type(opusrec) ~= "table" or not opusrec.nettest or nettest then return false, "kein_c" end
-  local ok, err = opusrec.nettest(Config.server, Config.port, Config.ssl, "/rec/probe", Config.token or "", bytes)
+  local ok, err = opusrec.nettest(Config.server, Config.port, Config.ssl, Kern.config.probePath, Config.token or "", bytes)
   if not ok then return false, err end
   nettest = { bytes = bytes, cb = cb }
   return true
@@ -106,7 +104,7 @@ function Opus.update()
   if not list or #list == 0 or Net.busy or now() < retryAt then return end
   if not (Settings and Settings.paired and Settings.paired()) then return end
   local r = list[1]
-  Net.request("POST", "/rec/diag", json.encode(r), function(ok, status)
+  Net.request("POST", Kern.config.diagPath, json.encode(r), function(ok, status)
     local final = status and status >= 400 and status < 500 and status ~= 408 and status ~= 429
     if ok or final then
       table.remove(state.reports, 1)

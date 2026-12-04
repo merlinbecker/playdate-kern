@@ -1,5 +1,5 @@
 -- Einstellungen des Geräts (Spec 037): Serveradresse und Geräteschlüssel liegen nur im
--- Spielspeicher (playdate.datastore "settings"), nie im Build. Eine optionale config.pdz
+-- Spielspeicher (playdate.datastore Kern.config.settingsStore, Vorgabe "settings"), nie im Build. Eine optionale config.pdz
 -- (aus config.lua, nur für Entwickler) überschreibt die Werte; fehlt sie, bricht nichts.
 
 -- Vorgaben; Adresse und Schlüssel kommen erst am Gerät dazu.
@@ -19,11 +19,10 @@ Config = {
 
 Settings = { overlay = false, overlayError = nil }
 
-local STORE <const> = "settings"
 local stored = {}
 local overlay = nil   -- Werte aus config.pdz, gehen immer vor
 
-local function save() playdate.datastore.write(stored, STORE) end
+local function save() playdate.datastore.write(stored, Kern.config.settingsStore) end
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
@@ -89,7 +88,7 @@ local function apply()
 end
 
 function Settings.load()
-  stored = playdate.datastore.read(STORE) or {}
+  stored = playdate.datastore.read(Kern.config.settingsStore) or {}
   overlay = loadOverlay()
   Settings.overlay = overlay ~= nil
   apply()
@@ -129,6 +128,6 @@ end
 -- „Server ändern“: alles weg
 function Settings.forgetServer()
   stored = {}
-  playdate.datastore.delete(STORE)
+  playdate.datastore.delete(Kern.config.settingsStore)
   apply()
 end

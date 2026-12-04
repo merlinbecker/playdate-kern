@@ -2,6 +2,7 @@
 -- API nach Inside Playdate (SDK 3.x, playdate.network): http.new fragt beim ersten Zugriff je
 -- Server nach der Erlaubnis (das Spiel pausiert dabei, deshalb nur aus playdate.update, nie aus
 -- einem Callback); abgelehnt → nil und Fehlertext. Adresse und Schlüssel aus Config (settings.lua, Spec 037).
+-- Spec 053: Grund der Erlaubnis (Kern.config.netReason) und Pfad des Vorwärmens (probePath) aus kern.lua.
 --
 -- Spec 047: Keep-alive. Eine Verbindung je Server wird für aufeinanderfolgende Anfragen
 -- wiederverwendet (setKeepAlive(true), kein close() nach Erfolg), damit nicht jede Anfrage einen
@@ -23,13 +24,12 @@
 -- Gehaltene Verbindung (Nachtrag): Alle offenen Aufnahmen gehen nacheinander über dieselbe Verbindung.
 -- Nach dem Leeren des Puffers bleibt sie bis zu HOLD_MS (60 s) offen (Net.hold), sonst IDLE_MS (20 s);
 -- danach schließt Net.update sie aktiv (Akku). Vorwärmen: Während der Aufnahme (und dem Herunterrechnen)
--- baut Net.keepWarm() die Verbindung mit GET /rec/probe?n=0 auf und wiederholt das alle WARM_MS (20 s),
+-- baut Net.keepWarm() die Verbindung mit GET <probePath>?n=0 auf und wiederholt das alle WARM_MS (20 s),
 -- damit das WLAN nicht nach 30 s abschaltet und die Frontdoor (keepalive_timeout 90 s für /rec) sie hält.
 -- Nie während eines Uploads: Net hat einen Platz, und gepingt wird nur, wenn er frei ist.
 
 Net = { busy = false, enabled = false, lastError = nil, unauthorized = false, opened = 0 }
 
-local REASON <const> = "Karten abholen, Sprachaufträge senden und das Gerät koppeln"
 local IDLE_MS <const> = 20000      -- länger unbenutzt: lieber neu aufbauen als auf eine tote Verbindung senden
 local WATCHDOG_MS <const> = 60000  -- kommt gar kein Callback, Anfrage als gescheitert abschließen
 local READ_TIMEOUT_S <const> = 30  -- Lua-API: Sekunden (C-API: ms); SDK-Vorgabe 1 s
@@ -39,7 +39,9 @@ local WARM_MS <const> = 20000      -- beim Vorwärmen so oft eine kleine Anfrage
 Net.IDLE_MS, Net.HOLD_MS, Net.WARM_MS = IDLE_MS, HOLD_MS, WARM_MS
 Net.holdUntil = 0
 Net.READ_TIMEOUT_S = READ_TIMEOUT_S
-Net.REASON = REASON
+
+-- Grund bei der Netzwerk-Erlaubnis (auch für nettcp.lua)
+function Net.reason() return Kern.config.netReason end
 
 local cached = nil    -- { conn, key, lastUsed }
 local current = nil   -- laufende Anfrage { finish, started }
@@ -94,7 +96,7 @@ local function connection()
   local key, t = serverKey(), now()
   if cached and (cached.key ~= key or Net.stale(t)) then Net.drop() end
   if cached then return cached.conn end
-  local conn, err = playdate.network.http.new(Config.server, Config.port, Config.ssl, REASON)
+  local conn, err = playdate.network.http.new(Config.server, Config.port, Config.ssl, Net.reason())
   if not conn then return nil, err end
   Net.opened = Net.opened + 1
   if conn.setConnectTimeout then conn:setConnectTimeout(10) end
@@ -227,5 +229,5 @@ function Net.keepWarm()
   if cached and cached.key == serverKey() and t - cached.lastUsed < WARM_MS then return false end
   if Net.warmAt and t - Net.warmAt < WARM_MS then return false end   -- auch gescheiterte nicht öfter
   Net.warmAt = t
-  return Net.request("GET", "/rec/probe?n=0", nil, function() end)
+  return Net.request("GET", Kern.config.probePath .. "?n=0", nil, function() end)
 end

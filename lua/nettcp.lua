@@ -34,7 +34,7 @@ function NetTcp.head(method, path, n)
   local lines = {
     method .. " " .. path .. " HTTP/1.1",
     "Host: " .. host,
-    "User-Agent: PocketConcierge-Playdate",
+    "User-Agent: " .. Kern.config.userAgent,
     "Content-Type: application/octet-stream",
     "Content-Length: " .. n,
     "Connection: close",
@@ -86,7 +86,7 @@ function NetTcp.request(method, path, body, cb)
               written = 0, raw = {} }
   local tcp = playdate.network.tcp
   local conn, err = nil, nil
-  if Config.server and tcp and tcp.new then conn, err = tcp.new(Config.server, Config.port, Config.ssl, Net.REASON) end
+  if Config.server and tcp and tcp.new then conn, err = tcp.new(Config.server, Config.port, Config.ssl, Net.reason()) end
   if not conn then
     NetTcp.lastError = err or "tcp nicht verfügbar"
     cb(false, 0, nil, nil, { stage = "open" })

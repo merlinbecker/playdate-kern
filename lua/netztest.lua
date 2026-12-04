@@ -19,6 +19,7 @@
 -- Engpass → Codec. Dominieren Aufbau und fester Aufwand je Anfrage, hilft kein Codec.
 -- Das Systemmenü erlaubt höchstens drei eigene Einträge (Neu koppeln, Server ändern, Netztest); deshalb
 -- schaltet A im Ergebnis den Upload über TCP an und aus (Settings.setUploadTcp), B schließt.
+-- Spec 053: Pfade aus kern.lua (probePath, diagPath); die Namen oben sind die Vorgaben.
 
 Netztest = { active = false, running = false, results = {}, step = 0 }
 
@@ -167,11 +168,11 @@ local function launch(i)
   if s.fresh then Net.drop() end
   local started
   if s.kind == "put" then
-    started = Net.request("PUT", "/rec/probe", body(s.n), done)
+    started = Net.request("PUT", Kern.config.probePath, body(s.n), done)
   elseif s.kind == "get" then
-    started = Net.request("GET", "/rec/probe?n=" .. s.n, nil, done)
+    started = Net.request("GET", Kern.config.probePath .. "?n=" .. s.n, nil, done)
   else
-    started = NetTcp.request("PUT", "/rec/probe", body(s.n), done)
+    started = NetTcp.request("PUT", Kern.config.probePath, body(s.n), done)
   end
   if started then waiting = Netztest.step == i and Netztest.results[i] == nil end
 end
@@ -190,7 +191,7 @@ function Netztest.update()
     return
   end
   if #diagQueue > 0 then
-    Net.request("POST", "/rec/diag", table.remove(diagQueue, 1), function() end)
+    Net.request("POST", Kern.config.diagPath, table.remove(diagQueue, 1), function() end)
   end
 end
 

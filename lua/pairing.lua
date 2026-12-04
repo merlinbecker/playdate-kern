@@ -5,9 +5,9 @@
 --   4. POST /geraet/v1/kopplung/abholen {kopplung} alle intervall Sekunden:
 --      202 offen, 200 {schluessel, geraet, name}, 410 abgelaufen → neuer Code
 -- Das Geheimnis der Kopplung bleibt nur im Speicher; nach einem Neustart gibt es einen neuen Code.
+-- Spec 053: Pfade (pairPath, pairPollPath), Art und Name des Geräts, Texte und das Zeichnen
+-- (drawScreen) kommen aus kern.lua; die Pfade oben sind die Vorgaben.
 Pairing = { active = false, onDone = nil }
-
-local NAME <const> = "Playdate"
 
 local p = { state = "idle" }   -- address | keyboard | start | wait | code | error
 
@@ -27,7 +27,7 @@ local function reason(status)
   if status == 0 then return "Keine Verbindung: " .. tostring(Net.lastError or "unbekannt") end
   if status == 404 then return "Server kennt die Kopplung nicht (404). Von außen: Geräte-API freischalten." end
   if status == 429 then return "Zu viele Kopplungen (429). Später erneut versuchen." end
-  if status == 503 then return "Kartenverteiler nicht erreichbar (503)." end
+  if status == 503 then return Kern.config.pairUnavailableHint end
   return "Fehler " .. tostring(status)
 end
 
@@ -68,7 +68,8 @@ end
 local function startPairing()
   p.state = "wait"
   local mine = p
-  Net.request("POST", "/geraet/v1/kopplung", json.encode({ art = "playdate", name = NAME }), function(ok, status, body)
+  local c = Kern.config
+  Net.request("POST", c.pairPath, json.encode({ art = c.pairArt, name = c.pairName }), function(ok, status, body)
     if p ~= mine then return end                  -- inzwischen neu begonnen (Menü)
     local res = ok and decode(body) or nil
     if not res or type(res.kopplung) ~= "string" or type(res.code) ~= "string" then
@@ -87,7 +88,7 @@ local function poll()
   p.nextPoll = now() + p.interval * 1000
   p.polling = true
   local mine = p
-  Net.request("POST", "/geraet/v1/kopplung/abholen", json.encode({ kopplung = p.secret }), function(ok, status, body)
+  Net.request("POST", Kern.config.pairPollPath, json.encode({ kopplung = p.secret }), function(ok, status, body)
     mine.polling = false
     if p ~= mine or p.state ~= "code" then return end   -- inzwischen neu begonnen (Menü)
     if status == 202 then p.message = nil; return end
@@ -117,30 +118,32 @@ function Pairing.update()
   end
 end
 
--- Bildschirm als Textblöcke; gezeichnet mit Tiles.screen (Schrift-Glyphs der Tilemap, Spec 042),
--- nur ohne Tilemap mit dem alten Renderer. Neu gezeichnet wird nur, wenn sich etwas ändert.
+-- Bildschirm als Textblöcke {title, cols, blocks = {{s, bold} | {big}}}; gezeichnet von der App über
+-- Kern.config.drawScreen(spec) (in Pocket Concierge: Tiles.screen, ohne Tilemap der alte Renderer).
+-- Neu gezeichnet wird nur, wenn sich etwas ändert.
 local lastKey = nil
 
 local function spec()
+  local c = Kern.config
   local blocks, cols = {}, nil
   local function add(s, bold) if s and s ~= "" then blocks[#blocks + 1] = { s = s, bold = bold } end end
   if p.state == "keyboard" then
     cols = math.floor(playdate.keyboard.left() / 8) - 2
     add("Serveradresse", true)
     add(playdate.keyboard.text)
-    add("host oder host:port (https). Im LAN: http://192.168.1.20:8000")
+    add(c.pairKeyboardHint)
   elseif p.state == "address" then
     add("Serveradresse eingeben", true)
     add(p.message)
-    add("Adresse deines Pocket Concierge, z. B. host:8443 (https) oder im LAN http://192.168.1.20:8000.")
+    add(c.pairAddressHint or ("Adresse des Servers für " .. c.appName .. ", z. B. host:8443 (https) oder im LAN http://192.168.1.20:8000."))
     add("A: eingeben", true)
   elseif p.state == "start" or p.state == "wait" then
     add("Verbinde mit " .. Settings.formatAddress() .. " …")
   elseif p.state == "code" then
-    add("Auf /karten/: Gerät anmelden > Gerät zeigt einen Code", true)
-    local c = p.code
-    if #c == 8 then c = c:sub(1, 4) .. "-" .. c:sub(5) end
-    blocks[#blocks + 1] = { big = c }
+    add(c.pairConfirmHint, true)
+    local code = p.code
+    if #code == 8 then code = code:sub(1, 4) .. "-" .. code:sub(5) end
+    blocks[#blocks + 1] = { big = code }
     local left = math.max(0, math.floor((p.expiresAt - now()) / 1000))
     add(string.format("gültig noch %d:%02d · %s", left // 60, left % 60, Settings.formatAddress()))
     add(p.message)
@@ -149,8 +152,10 @@ local function spec()
     add(p.message)
     add("A: erneut versuchen · Menü: Server ändern")
   end
-  return { title = "Pocket Concierge koppeln", cols = cols, blocks = blocks }
+  return { title = c.pairTitle or (c.appName .. " koppeln"), cols = cols, blocks = blocks }
 end
+
+function Pairing.spec() return spec() end
 
 function Pairing.draw()
   local sp = spec()
@@ -159,7 +164,7 @@ function Pairing.draw()
   local key = table.concat(parts, "\n")
   if key == lastKey and not playdate.keyboard.isVisible() then return end
   lastKey = key
-  if Tiles.ready then Tiles.screen(sp) else Renderer.screen(sp) end
+  if Kern.config.drawScreen then Kern.config.drawScreen(sp) end
 end
 
 -- Nach dem Verlassen der Kopplung beim nächsten Mal sicher neu zeichnen

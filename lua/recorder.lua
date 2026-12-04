@@ -39,7 +39,7 @@ end
 
 local function startOpus()
   -- Erlaubnis vorher hier im update-Kontext: In C gibt es keinen pausierenden Dialog (Inside Playdate with C)
-  if snd.micinput.requestAccess then pcall(snd.micinput.requestAccess, "Sprachaufträge aufnehmen") end
+  if snd.micinput.requestAccess then pcall(snd.micinput.requestAccess, Kern.config.micReason) end
   local id = newId()
   playdate.file.mkdir("rec")
   Opus.mark(id)   -- Absturzmarke vor dem Start des Encoders

@@ -28,6 +28,9 @@
 --   Bei Fehlschlägen höchstens einmal je Minute POST /rec/diag {why = "upload_fail", …}.
 -- * Mit Config.uploadTcp geht der Chunk über NetTcp (echter Fortschritt); klappt open/TLS nicht, nimmt
 --   die App für diesen Eintrag wieder HTTP (weg = "tcp_http").
+--
+-- Spec 053: Datastore (outboxStore), Pfade (recPath, diagPath, interactionPath) und der Haken
+-- onInteractionGone (Server meldet 410) aus kern.lua; die Namen oben sind die Vorgaben.
 
 Outbox = { items = {}, retryAt = 0, backoff = 2, info = "", sending = false, active = nil }
 
@@ -53,11 +56,11 @@ end
 local function chunkSize(item) return item.size or LEGACY_CHUNK end
 local function rawPath(id) return "rec/" .. id .. ".raw" end
 
-local function save() playdate.datastore.write(Outbox.items, "outbox") end
+local function save() playdate.datastore.write(Outbox.items, Kern.config.outboxStore) end
 
 -- Nach dem Start: Stand beim Server immer neu abfragen (next = nil), er kann sich geändert haben
 function Outbox.load()
-  Outbox.items = playdate.datastore.read("outbox") or {}
+  Outbox.items = playdate.datastore.read(Kern.config.outboxStore) or {}
   for _, it in ipairs(Outbox.items) do
     if it.kind == "rec" then it.next, it.noTcp, it.beyond = nil, nil, nil end
   end
@@ -287,7 +290,7 @@ local function sendChunk(item, n)
   phases[item.id].body, phases[item.id].tcp = #data, tcp
   if tcp then u.weg = "tcp" elseif u.weg ~= "tcp_http" then u.weg = "http" end
   local t0 = now()
-  local path = "/rec/" .. item.id .. "/chunk/" .. n
+  local path = Kern.config.recPath .. "/" .. item.id .. "/chunk/" .. n
   local function done(ok, status, _, _, info)
     local ms = now() - t0
     u.req = u.req + 1
@@ -334,7 +337,7 @@ local function stepRecording(item)
     -- Server fragen, welche Chunks er schon hat (Wiederaufnahme)
     phase(item.id, "connect", item.bytes)
     local t0 = now()
-    Net.request("GET", "/rec/" .. item.id, nil, function(ok, status, body)
+    Net.request("GET", Kern.config.recPath .. "/" .. item.id, nil, function(ok, status, body)
       local ms = now() - t0
       if not ok then return fail(item, status, ms, 0) end
       if not u.connMs then u.connMs = ms end
@@ -362,7 +365,7 @@ local function stepRecording(item)
     local meta = json.encode({ format = item.format, rate = item.rate, chunks = item.chunks, signed = Config.signed,
                                client = diag(item) })
     phase(item.id, "confirm", item.bytes)
-    Net.request("POST", "/rec/" .. item.id .. "/done", meta, function(ok, status)
+    Net.request("POST", Kern.config.recPath .. "/" .. item.id .. "/done", meta, function(ok, status)
       if ok then success(); return confirmed(item) end
       if status == 409 then   -- Server fehlt etwas: neu abgleichen, Datei bleibt
         success()
@@ -388,7 +391,7 @@ local function stepChoice(item)
   else
     body = json.encode({ id = item.id, card = item.card, value = item.value })
   end
-  Net.request("POST", "/interaction", body, function(ok, status)
+  Net.request("POST", Kern.config.interactionPath, body, function(ok, status)
     -- Spec 044: 410 = Karte gibt es nicht mehr: verwerfen, nicht wiederholen. Andere 4xx (außer 408/429)
     -- ändern sich durch Wiederholen nicht und blockierten sonst den ganzen Puffer.
     local final = status and status >= 400 and status < 500 and status ~= 408 and status ~= 429
@@ -398,7 +401,7 @@ local function stepChoice(item)
     Outbox.active = nil
     if status == 410 then
       Outbox.info = "Karte nicht mehr aktuell"
-      if Inbox and Inbox.forget then Inbox.forget(item.card) end
+      if Kern.config.onInteractionGone then Kern.config.onInteractionGone(item.card) end
     elseif not ok then
       Outbox.info = "nicht gesendet (" .. tostring(status) .. ")"
     end
@@ -428,7 +431,7 @@ function Outbox.update()
   if Outbox.diag and Outbox.backoff == 2 then   -- erst, wenn wieder eine Anfrage durchging
     local body = Outbox.diag
     Outbox.diag = nil
-    Net.request("POST", "/rec/diag", body, function() end)
+    Net.request("POST", Kern.config.diagPath, body, function() end)
     return
   end
   if #Outbox.items == 0 then return end
