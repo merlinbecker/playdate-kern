@@ -2,7 +2,7 @@
 
 Gemeinsamer Kern für Playdate-Apps, die mit einem Server über die Geräte-API von Pocket Concierge sprechen: Sprachaufnahme mit Opus im C-Teil (Rückfall PCM), Sendepuffer mit Speicher bis zur Bestätigung, gehaltene TLS-Verbindung mit Vorwärmen, Upload über die TCP-API mit echtem Fortschritt, Netztest (Lua und C) und Kopplung per Gerätecode. Der Kern zeichnet nichts selbst: Darstellung, Karten und Bedienung gehören der App.
 
-Entstanden in Pocket Concierge (Spec 053). Spec-Nummern in Kommentaren beziehen sich auf dieses Repo: 037 Kopplung, 047 Upload am Stück, 048 Netz und Netztest, 049 Opus im C-Teil, 053 Kern.
+Entstanden in [Pocket Concierge](https://github.com/merlinbecker/pocket-concierge) (dort Spec 053); die Geschichte der Dateien ist hier erhalten. Spec-Nummern in Kommentaren des Codes beziehen sich auf Pocket Concierge: 037 Kopplung, 047 Upload am Stück, 048 Netz und Netztest, 049 Opus im C-Teil, 053 Kern. Specs dieses Repos liegen unter `specs/`, die Architektur unter `docs/arc42/`.
 
 ## Inhalt
 
@@ -20,7 +20,9 @@ Entstanden in Pocket Concierge (Spec 053). Spec-Nummern in Kommentaren beziehen 
 | `c/opusrec_pd.c`, `c/opusrec_pd.h` | Lua-Tabelle `opusrec`, Mikrofon-Callback, Datei, C-Netztest, `eventHandler` |
 | `c/opusrec_core.*`, `c/fir_taps.h`, `c/opusrec_alloc.h` | Ring, Tiefpass, 16 kHz, AGC, Opus SILK, Format PDOP (plattformunabhängig) |
 | `c/Makefile`, `c/opus.mk` | Gerätebau mit `common.mk` des SDK, Quellen und Optionen von libopus |
-| `c/test/` | Linux-Prüfstand (gcc, espeak-ng): Dauer, Qualität, Rechenzeit, Speicher, AGC |
+| `c/test/` | Linux-Prüfstand (gcc, espeak-ng): Dauer, Qualität, Rechenzeit, Speicher, AGC; `opusdec.py` dekodiert PDOP |
+| `example/` | kleinste App mit dem Kern (Kopplung, B nimmt auf, Netztest); baut in der CI das `.pdx` |
+| `tests/` | Lua-Tests mit lupa und einer Attrappe der Playdate-API (`umgebung.py`) |
 
 ## Schnittstelle
 
@@ -61,22 +63,39 @@ Die App lädt `kern.lua` zuerst und ruft einmal `Kern.setup{…}`. Die Module le
 - `Netztest.start()`, `update()`, `onA()`, `close()`, `window()`; `Netztest.active`, `running`.
 - `Pairing.begin(askAddress)`, `update()`, `draw()`, `onA()`, `spec()`, `invalidate()`; `Pairing.active`, `Pairing.onDone`.
 
-Jeden Frame ruft die App `Net.update()`, `NetTcp.update()`, `Recorder.update()`, `Netztest.update()`, `Outbox.update()` und `Opus.update()` (die beiden letzten nicht während der Aufnahme bzw. des Netztests), während der Kopplung `Pairing.update()` und `Pairing.draw()`. Beim Start: `Settings.load()`, `Outbox.load()`, `Opus.load()`, `Recorder.recover()`, `Net.init()`. Ein vollständiges Beispiel ist `main.lua` von Pocket Concierge.
+Jeden Frame ruft die App `Net.update()`, `NetTcp.update()`, `Recorder.update()`, `Netztest.update()`, `Outbox.update()` und `Opus.update()` (die beiden letzten nicht während der Aufnahme bzw. des Netztests), während der Kopplung `Pairing.update()` und `Pairing.draw()`. Beim Start: `Settings.load()`, `Outbox.load()`, `Opus.load()`, `Recorder.recover()`, `Net.init()`. Ein kleines vollständiges Beispiel ist `example/source/main.lua`.
 
 Voraussetzungen der App: die globale Tabelle `json` (SDK) und `CoreLibs/keyboard` für die Kopplung.
 
 ## Einbinden
 
-Der Kern liegt als Unterordner in der App, z. B. unter `playdate/kern/`:
+Die App holt den Kern als Git-Submodul, z. B. unter `playdate/kern/` (das Repo ist öffentlich, Klonen braucht kein Token):
 
 ```bash
-# Submodul
-git submodule add <url-des-kern-repos> playdate/kern
-# oder Subtree (ohne Submodul-Handgriffe beim Klonen)
-git subtree add --prefix=playdate/kern <url-des-kern-repos> main --squash
+git submodule add https://github.com/merlinbecker/playdate-kern.git playdate/kern
+git commit -m "Kern als Submodul"
 ```
 
-Aus Pocket Concierge entsteht das Repo des Kerns mit `git subtree split --prefix=playdate/kern -b kern` (Geschichte bleibt erhalten).
+Wer die App klont, holt den Kern mit:
+
+```bash
+git clone --recursive <url-der-app>
+# oder nachträglich in einem bestehenden Klon
+git submodule update --init
+```
+
+In der CI der App: `actions/checkout` mit `submodules: true`.
+
+**Stand anheben.** Das Submodul zeigt auf einen festen Commit. Einen neuen Stand des Kerns holt die App bewusst:
+
+```bash
+git -C playdate/kern fetch origin
+git -C playdate/kern checkout <commit oder origin/main>
+git add playdate/kern
+git commit -m "Kern auf <kurz-sha> angehoben"
+```
+
+Danach die Tests und den Build der App laufen lassen; Änderungen an Vorgaben oder Schnittstelle stehen in der Spec des Kerns.
 
 ## Build
 
@@ -96,7 +115,7 @@ import "kern/net"
 
 `pdc` folgt dem Link (geprüft mit SDK 3.1.2); die Module landen in `main.pdz`, im `.pdx` bleibt ein leerer Ordner `kern/`. Wer `source/` kopiert (z. B. für einen Wegwerf-Build), nimmt `cp -RL`. Ohne symbolische Links (Windows ohne `core.symlinks`) den Ordner `lua/` vor dem Bauen nach `source/kern/` kopieren.
 
-**C.** libopus liegt nicht im Repo. Die App lädt das gepinnte Release-Tarball (opus 1.5.2, SHA-256 prüfen) nach `kern/c/third_party/` und baut:
+**C.** libopus liegt nicht im Repo. Die App lädt das gepinnte Release-Tarball (opus 1.5.2, SHA-256 `65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1`) nach `kern/c/third_party/` und baut:
 
 ```bash
 make -C playdate/kern/c device-elf PLAYDATE_SDK_PATH=<sdk> OPUS_DIR=third_party/opus-1.5.2
@@ -105,10 +124,16 @@ cp playdate/kern/c/build/pdex.elf playdate/source/pdex.elf     # pdc macht darau
 
 Hat die App eigenen C-Code: `APP_SRC="<dateien>" APP_DEFS=-DKERN_APP_EVENTHANDLER` und im eigenen `eventHandler` `kern_opusrec_event(pd, event, arg)` aus `opusrec_pd.h` aufrufen.
 
-**Prüfstand.** `make -C playdate/kern/c/test OPUS_DIR=../third_party/opus-1.5.2 CC=gcc`, dann `bash playdate/kern/c/test/ci-check.sh <arbeitsordner> <python mit numpy>`. Dekodiert wird mit `opusdec.py` des Servers: Ordner in `OPUSDEC_DIR`, sonst sucht `quality.py` oberhalb des Kerns nach `server/opusdec.py`. Ein Beispiel für die ganze CI ist `.github/workflows/pdx-build.yml` in Pocket Concierge.
+**Prüfstand.** libopus nach `c/third_party/` laden, dann `make -C c/test OPUS_DIR=../third_party/opus-1.5.2 CC=gcc` und `bash c/test/ci-check.sh <arbeitsordner> <python mit numpy>` (braucht espeak-ng und libopus0). Dekodiert wird mit `c/test/opusdec.py`; eine App kann mit `OPUSDEC_DIR=<ordner>` auf den Decoder ihres Servers zeigen und prüft dann diesen. Die ganze CI steht in `.github/workflows/ci.yml`.
 
-**Tests.** Die Lua-Tests von Pocket Concierge (`playdate/tests/`, lupa) laden die Module direkt aus `lua/`; `test_kern.py` prüft eine zweite Konfiguration.
+**Tests.** `python -m pytest -q tests` (lupa 2.8, pytest): Netz, Puffer, TCP, Opus mit einer Attrappe für `opusrec`, Konfiguration einer zweiten App (`test_kern.py`) und die Beispiel-App. Apps prüfen den Kern zusätzlich mit ihrer eigenen Konfiguration in ihren Tests.
+
+**Beispiel-App.** Nach dem C-Build `cp c/build/pdex.elf example/source/` und `pdc example/source Kern-Beispiel.pdx`.
 
 ## Lizenz von libopus
 
-Der C-Teil linkt libopus 1.5.2 (BSD-3-Clause, Xiph.Org Foundation u. a.) statisch ins `pdex.bin`. Wer ein `.pdx` weitergibt, muss den Lizenzhinweis von libopus beilegen bzw. nennen. Details und Wortlaut: `docs/third-party/libopus.md` in Pocket Concierge; ein eigenes Repo des Kerns übernimmt diese Datei.
+Der C-Teil linkt libopus 1.5.2 (BSD-3-Clause, Xiph.Org Foundation u. a.) statisch ins `pdex.bin`. Wer ein `.pdx` weitergibt, muss den Lizenzhinweis von libopus beilegen bzw. nennen. Details und Wortlaut: [`docs/third-party/libopus.md`](docs/third-party/libopus.md).
+
+## Lizenz des Kerns
+
+Noch keine Lizenzdatei (wie in Pocket Concierge); die Wahl trifft der Eigentümer des Repos.
