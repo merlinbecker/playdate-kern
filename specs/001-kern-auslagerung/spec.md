@@ -18,7 +18,7 @@ Betroffene arc42-Kapitel: alle (erste Fassung).
 4. **Prüfstand.** Der Decoder für den Prüfstand liegt als kleinste Kopie in `c/test/opusdec.py` (PDOP lesen, dekodieren). `quality.py` nimmt `OPUSDEC_DIR`, sonst diese Kopie; Pocket Concierge zeigt in seiner CI weiter auf den Decoder seines Servers.
 5. **Beispiel-App.** `example/` ist die kleinste App mit dem Kern (Kopplung, B nimmt auf und beendet, Netztest im Menü). Die CI baut mit ihr den C-Teil für das Gerät und ein `.pdx`. Sie bindet den Kern wie eine echte App über einen symbolischen Link `example/source/kern → ../../lua` ein.
 6. **Doku-Prüfung.** `tools/plantuml/` (pumldoc, C4-Kopie, Stil, Lock-Datei) aus Pocket Concierge; die CI rendert alle Diagramme lokal.
-7. **Lizenz.** Pocket Concierge hat keine Lizenzdatei; dieses Repo übernimmt das. Eine Lizenz wählt der Eigentümer. Der Hinweis zu libopus liegt in `docs/third-party/libopus.md`.
+7. **Lizenz.** MIT (Lizenzregel des Eigentümers vom 04.12.2026). Der Hinweis zu libopus liegt in `docs/third-party/libopus.md`.
 
 ## User Scenarios & Testing *(mandatory)*
 
