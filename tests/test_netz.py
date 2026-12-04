@@ -367,3 +367,65 @@ def test_done_reports_post_ms_from_end_of_recording(env):
             break
         c.cb(True, 200, json.dumps({"have": [], "status": "uploading"}) if c.method == "GET" else "{}")
     assert meta["client"]["post_ms"] == 10000 + 3 * 700 - 9000 and len(meta["client"]) <= 8
+
+
+# Spec 002: Empfang großer Antworten ohne Abschluss-Callback, Wächter ab letztem Stück, Net.info
+
+def test_full_body_without_complete_callback_finishes_after_grace(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body, h) GOT[#GOT + 1] = {ok = ok, st = st, body = body, h = h} end")
+    g.Net.request("GET", "/geraet/v1/paket/p/manifest.json", None, cb)
+    c = g.HTTP.conns[1]
+    assert g.Net.info().phase == "verbinden"
+    c.status = 200
+    c.headers = env.table_from({"Content-Length": "12608", "ETag": '"abc"'})
+    c.body = "m" * 8000                       # erstes Stück, kein Request-Callback
+    g.NOW = 1000
+    g.Net.update()
+    i = g.Net.info()
+    assert i.phase == "body" and i.got == 8000 and i.want == 12608 and i.status == 200
+    c.body = "m" * 4608
+    g.NOW = 2000
+    g.Net.update()                            # alles da, Gnadenfrist läuft
+    assert g.Net.busy is True
+    g.NOW = 3100
+    g.Net.update()
+    assert g.Net.busy is False and g.GOT[1].ok is True and len(g.GOT[1].body) == 12608
+    assert g.Net.early == 1 and g.Net.last.phase == "fertig" and g.Net.last.early is True
+    assert c.closed == 1                      # verworfen: ein später Callback träfe sonst die nächste Anfrage
+    c.complete()                              # verspäteter Callback der alten Verbindung: ohne Wirkung
+    assert len(g.GOT) == 1
+    g.Net.request("GET", "/geraet/v1/paket/p/welt.json", None, cb)
+    assert g.Net.opened == 2 and g.Net.busy is True
+
+
+def test_watchdog_counts_from_last_received_chunk(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st} end")
+    g.Net.request("GET", "/gross", None, cb)
+    c = g.HTTP.conns[1]
+    c.status = 200
+    for k in range(1, 6):                     # 5 × 50 s, jedes Mal kommt etwas: kein Abbruch
+        g.NOW = k * 50000
+        c.body = "x" * 1000
+        g.Net.update()
+    assert g.Net.busy is True and g.Net.info().got == 5000
+    g.NOW = 250000 + g.Net.WATCHDOG_MS + 1    # dann nichts mehr
+    g.Net.update()
+    assert g.Net.busy is False and g.GOT[1].ok is False
+    last = g.Net.last
+    assert last.phase == "fehler" and last.err == "Zeitüberschreitung" and last.got == 5000 and last.status == 200
+    assert c.closed == 1
+
+
+def test_info_after_normal_completion(env):
+    g = env.globals()
+    cb = env.rt.eval("function() end")
+    g.Net.request("GET", "/a", None, cb)
+    c = g.HTTP.conns[1]
+    g.NOW = 700
+    c.respond(c, 200, "{}")
+    i = g.Net.info()
+    assert i.phase == "fertig" and i.got == 2 and i.ms == 700 and i.path == "/a" and i.early is False

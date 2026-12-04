@@ -27,16 +27,33 @@
 -- baut Net.keepWarm() die Verbindung mit GET <probePath>?n=0 auf und wiederholt das alle WARM_MS (20 s),
 -- damit das WLAN nicht nach 30 s abschaltet und die Frontdoor (keepalive_timeout 90 s für /rec) sie hält.
 -- Nie während eines Uploads: Net hat einen Platz, und gepingt wird nur, wenn er frei ist.
+--
+-- Spec 002 (Empfang großer Antworten): Am Gerät kam bei einer Antwort von 12,6 KB (Server: 200, ganz gesendet)
+-- nie der Abschluss-Callback; nach 60 s brach der Wächter ab („Zeitüberschreitung“). Bis dahin war keine
+-- Antwort über ~10 KB je am Gerät angekommen. Deshalb verlässt sich Net nicht mehr allein auf die Callbacks:
+--   * Net.update liest jeden Frame, was getBytesAvailable meldet (nicht nur im Request-Callback).
+--   * Ist die Länge bekannt (Content-Length bzw. getProgress) und ganz da, gilt die Anfrage nach FINISH_GRACE_MS
+--     ohne Abschluss-Callback als fertig (Net.early zählt das, die Diagnose zeigt es). Die Verbindung wird
+--     dann verworfen: Ein verspäteter Callback des SDK träfe sonst die nächste Anfrage auf derselben Verbindung.
+--   * Der Wächter zählt ab dem letzten empfangenen Stück (STALL_MS), nicht ab dem Start: Große Antworten
+--     dürfen dauern, solange Daten fließen. Obergrenze je Anfrage MAX_MS.
+--   * Net.info() beschreibt die laufende bzw. letzte Anfrage (Pfad, Phase, Bytes empfangen/erwartet, Status,
+--     Dauer, Fehler) für Anzeige und Diagnose. Phasen: verbinden, kopf, body, fertig, fehler.
 
 Net = { busy = false, enabled = false, lastError = nil, unauthorized = false, opened = 0 }
 
 local IDLE_MS <const> = 20000      -- länger unbenutzt: lieber neu aufbauen als auf eine tote Verbindung senden
-local WATCHDOG_MS <const> = 60000  -- kommt gar kein Callback, Anfrage als gescheitert abschließen
+local WATCHDOG_MS <const> = 60000  -- so lange ohne neues Byte (und ohne Callback): gescheitert (Spec 002: ab letztem Stück)
+local MAX_MS <const> = 600000      -- Obergrenze je Anfrage, auch wenn noch tröpfelnd Daten kommen
+local FINISH_GRACE_MS <const> = 1000  -- alles da, aber kein Abschluss-Callback: so lange warten, dann selbst abschließen
 local READ_TIMEOUT_S <const> = 30  -- Lua-API: Sekunden (C-API: ms); SDK-Vorgabe 1 s
 local WAKE_MS <const> = 5000       -- setEnabled(true) höchstens so oft
 local HOLD_MS <const> = 60000      -- nach dem Leeren des Puffers so lange offen halten
 local WARM_MS <const> = 20000      -- beim Vorwärmen so oft eine kleine Anfrage
 Net.IDLE_MS, Net.HOLD_MS, Net.WARM_MS = IDLE_MS, HOLD_MS, WARM_MS
+Net.WATCHDOG_MS, Net.MAX_MS, Net.FINISH_GRACE_MS = WATCHDOG_MS, MAX_MS, FINISH_GRACE_MS
+Net.early = 0         -- Anfragen, die ohne Abschluss-Callback über die Länge abgeschlossen wurden
+Net.last = nil        -- Zustand der letzten abgeschlossenen Anfrage (siehe Net.info)
 Net.holdUntil = 0
 Net.READ_TIMEOUT_S = READ_TIMEOUT_S
 
@@ -129,8 +146,21 @@ function Net.request(method, path, body, cb, extra)
   local headers = {}
   if Config.token then headers["X-Token"] = Config.token end
   for k, v in pairs(extra or {}) do headers[k] = v end
-  local req = { started = now(), conn = conn, parts = {} }
+  local req = { started = now(), conn = conn, parts = {}, path = path, method = method, got = 0,
+                lastData = now(), phase = "verbinden", status = 0, want = nil, fullAt = nil, err = nil }
   current = req
+  -- Erwartete Länge: Content-Length, sonst getProgress (gesamt), sonst nil
+  local function expected()
+    if req.want then return req.want end
+    local rh = conn.getResponseHeaders and conn:getResponseHeaders() or nil
+    local cl = tonumber(Net.header(rh, "Content-Length") or "")
+    if not cl and conn.getProgress then
+      local ok, _, total = pcall(conn.getProgress, conn)
+      if ok and tonumber(total) and total > 0 then cl = total end
+    end
+    req.want = cl
+    return cl
+  end
   -- Alles lesen, was schon da ist (read wartet nur, wenn weniger da ist als verlangt)
   local function drain()
     local n, rounds = conn:getBytesAvailable() or 0, 0
@@ -138,18 +168,38 @@ function Net.request(method, path, body, cb, extra)
       local d = conn:read(n)
       if not d or #d == 0 then break end
       req.parts[#req.parts + 1] = d
+      req.got = req.got + #d
+      req.lastData = now()
       n, rounds = conn:getBytesAvailable() or 0, rounds + 1
     end
+    local st = conn:getResponseStatus() or 0
+    if st > 0 then
+      req.status = st
+      if req.phase == "verbinden" then req.phase = "kopf" end
+      if req.got > 0 then req.phase = "body" end
+      expected()
+    end
   end
-  local function finish(ok)
+  req.drain = drain
+  local function snapshot(phase, err)
+    req.phase, req.err = phase, err
+    req.ms = now() - req.started
+    Net.last = Net.info(req)
+  end
+  local function finish(ok, early)
     if current ~= req then return end   -- schon abgeschlossen (z. B. Wächter) oder Callback einer älteren Anfrage
     current = nil
-    local status = conn:getResponseStatus() or 0
     drain()
+    local status = conn:getResponseStatus() or 0
+    if status == 0 and early then status = req.status end
     local data = table.concat(req.parts)
+    req.parts = nil
     local rh = conn.getResponseHeaders and conn:getResponseHeaders() or nil
     if status == 0 then Net.lastError = conn:getError() or "keine Verbindung" end
-    if ok and status > 0 and cached and cached.conn == conn then
+    if early then Net.early = Net.early + 1 end
+    req.early = early
+    snapshot((ok and status > 0) and "fertig" or "fehler", status == 0 and Net.lastError or nil)
+    if ok and status > 0 and not early and cached and cached.conn == conn then
       cached.lastUsed = now()            -- Verbindung bleibt offen für die nächste Anfrage
     elseif cached and cached.conn == conn then
       Net.drop()
@@ -159,10 +209,13 @@ function Net.request(method, path, body, cb, extra)
     if status >= 200 and status < 300 then Net.unauthorized = false end
     cb(ok and status >= 200 and status < 300, status, data, rh)
   end
+  req.finish = finish
   req.fail = function(msg)
     if current ~= req then return end
     current = nil
     Net.lastError = msg
+    snapshot("fehler", msg)
+    req.parts = nil
     if cached and cached.conn == conn then Net.drop() end
     Net.busy = false
     cb(false, 0, nil)
@@ -198,11 +251,36 @@ function Net.progress()
   return read, total, c:getResponseStatus()
 end
 
--- Jeden Frame: bleibt eine Anfrage ohne jeden Callback hängen, gilt sie als gescheitert
+-- Jeden Frame: Daten abholen (Spec 002: nicht nur im Callback), fertige Antworten ohne Abschluss-Callback
+-- abschließen, und eine Anfrage, bei der WATCHDOG_MS lang nichts mehr ankam, als gescheitert beenden.
 function Net.update()
-  if current and now() - current.started > WATCHDOG_MS then current.fail("Zeitüberschreitung") end
+  local req = current
+  if req then
+    local t = now()
+    if req.drain then req.drain() end
+    if current == req then
+      local want = req.want
+      if req.status > 0 and want and req.got >= want then
+        req.fullAt = req.fullAt or t
+        if t - req.fullAt >= FINISH_GRACE_MS then req.finish(true, true) end
+      elseif t - (req.lastData or req.started) > WATCHDOG_MS then
+        req.fail("Zeitüberschreitung")
+      elseif t - req.started > MAX_MS then
+        req.fail("Zeitüberschreitung (gesamt)")
+      end
+    end
+  end
   -- Leerlauf: gemerkte Verbindung aktiv schließen (Akku), nicht erst bei der nächsten Anfrage
   if not current and cached and Net.stale(now()) then Net.drop() end
+end
+
+-- Zustand einer Anfrage für Anzeige und Diagnose (ohne Argument: die laufende, sonst die letzte):
+-- { path, method, phase, got, want, status, ms, err, early }
+function Net.info(req)
+  req = req or current
+  if not req then return Net.last end
+  return { path = req.path, method = req.method, phase = req.phase, got = req.got, want = req.want,
+           status = req.status, ms = req.ms or (now() - req.started), err = req.err, early = req.early or false }
 end
 
 -- Ist die gemerkte Verbindung zu lange unbenutzt? (IDLE_MS, nach Net.hold bis HOLD_MS)
