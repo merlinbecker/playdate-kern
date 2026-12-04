@@ -2,3 +2,11 @@
 c/third_party/
 c/build/
 c/test/build/
+# Beispiel-App: pdex.elf aus dem C-Build, .pdx aus pdc
+example/source/pdex.elf
+example/source/pdex.bin
+*.pdx/
+*.pdx.zip
+# Python
+__pycache__/
+.pytest_cache/

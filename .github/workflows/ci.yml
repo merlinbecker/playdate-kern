@@ -1,0 +1,171 @@
+# Playdate-Kern: Build und Tests je Push und PR (Spec 001).
+#
+# - lua:        Lua-Module headless mit lupa (tests/)
+# - opus-linux: Linux-Prüfstand des C-Teils mit gcc, libopus 1.5.2 (SHA-256 gepinnt), Sprachprobe mit espeak-ng;
+#               dekodiert wird mit c/test/opusdec.py gegen die libopus des Systems
+# - pdc:        C-Teil für das Gerät (arm-none-eabi-gcc, common.mk des SDK) und die Beispiel-App example/ als .pdx
+#
+# SDK-Lizenz (play.date/dev/sdk-license, Abschnitt 1-3): Installieren und Nutzen zum Bau des eigenen Spiels ist
+# erlaubt, Weitergabe des SDK nicht. Darum: SDK je Lauf direkt von download.panic.com, gepinnte Version + SHA-256,
+# KEIN actions/cache (öffentliches Repo), SDK nur in $RUNNER_TEMP, PRs aus Forks laden kein SDK.
+# libopus liegt nicht im Repo (BSD-3-Clause, Hinweis in docs/third-party/libopus.md).
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SDK_VERSION: "3.1.2"
+  SDK_SHA256: "7e3d912611e82f79007afd2a3a9e68a19c8bfc7025b5f761805f21368470d793"
+  OPUS_VERSION: "1.5.2"
+  OPUS_SHA256: "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1"
+  PDX_NAME: "Kern-Beispiel.pdx"
+  SRC_DIR: "example/source"
+
+jobs:
+  lua:
+    name: Lua-Tests (lupa)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: pytest
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/luatest"
+          "$RUNNER_TEMP/luatest/bin/pip" install --quiet "lupa==2.8" "pytest==9.2.0"
+          "$RUNNER_TEMP/luatest/bin/python" -m pytest -q tests
+
+  opus-linux:
+    name: Opus unter Linux (Qualität, Zeit, Speicher)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Pakete (espeak-ng, libopus0, numpy)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq espeak-ng libopus0
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "numpy==2.3.5"
+
+      - name: libopus laden (gepinnt, SHA-256)
+        run: |
+          set -euo pipefail
+          dest="c/third_party"
+          mkdir -p "$dest"
+          tgz="$RUNNER_TEMP/opus.tar.gz"
+          curl -fsSL --retry 3 --proto '=https' -o "$tgz" "https://downloads.xiph.org/releases/opus/opus-${OPUS_VERSION}.tar.gz" \
+            || curl -fsSL --retry 3 --proto '=https' -o "$tgz" "https://github.com/xiph/opus/releases/download/v${OPUS_VERSION}/opus-${OPUS_VERSION}.tar.gz"
+          echo "${OPUS_SHA256}  $tgz" | sha256sum -c -
+          tar xzf "$tgz" -C "$dest"
+          rm -f "$tgz"
+
+      - name: Prüfstand bauen (gcc)
+        run: |
+          set -euo pipefail
+          make -C c/test -j"$(nproc)" OPUS_DIR="../third_party/opus-${OPUS_VERSION}" CC=gcc > "$RUNNER_TEMP/make.log" 2>&1 \
+            || { tail -60 "$RUNNER_TEMP/make.log"; exit 1; }
+
+      - name: Sprachprobe kodieren, dekodieren, prüfen
+        run: bash c/test/ci-check.sh "$RUNNER_TEMP/opus" "$RUNNER_TEMP/venv/bin/python"
+
+  pdc:
+    name: pdc build (C-Teil und Beispiel-App)
+    # Kein SDK-Download für Code aus Forks
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Playdate SDK laden (nur für diesen Lauf)
+        run: |
+          set -euo pipefail
+          sdk_dir="$RUNNER_TEMP/playdate-sdk"
+          mkdir -p "$sdk_dir"
+          url="https://download.panic.com/playdate_sdk/Linux/PlaydateSDK-${SDK_VERSION}.tar.gz"
+          curl -fsSL --retry 3 --proto '=https' -o "$RUNNER_TEMP/sdk.tar.gz" "$url"
+          echo "${SDK_SHA256}  $RUNNER_TEMP/sdk.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/sdk.tar.gz" -C "$sdk_dir" --strip-components=1
+          rm -f "$RUNNER_TEMP/sdk.tar.gz"
+          echo "PLAYDATE_SDK_PATH=$sdk_dir" >> "$GITHUB_ENV"
+          echo "$sdk_dir/bin" >> "$GITHUB_PATH"
+
+      - name: ARM-Toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-arm-none-eabi libnewlib-arm-none-eabi
+          arm-none-eabi-gcc --version | head -1
+
+      - name: libopus laden (gepinnt, SHA-256)
+        run: |
+          set -euo pipefail
+          dest="c/third_party"
+          mkdir -p "$dest"
+          tgz="$RUNNER_TEMP/opus.tar.gz"
+          curl -fsSL --retry 3 --proto '=https' -o "$tgz" "https://downloads.xiph.org/releases/opus/opus-${OPUS_VERSION}.tar.gz" \
+            || curl -fsSL --retry 3 --proto '=https' -o "$tgz" "https://github.com/xiph/opus/releases/download/v${OPUS_VERSION}/opus-${OPUS_VERSION}.tar.gz"
+          echo "${OPUS_SHA256}  $tgz" | sha256sum -c -
+          tar xzf "$tgz" -C "$dest"
+          rm -f "$tgz"
+
+      - name: C-Teil bauen (pdex.elf)
+        run: |
+          set -euo pipefail
+          make -C c device-elf -j"$(nproc)" OPUS_DIR="third_party/opus-${OPUS_VERSION}" > "$RUNNER_TEMP/make.log" 2>&1 \
+            || { tail -60 "$RUNNER_TEMP/make.log"; exit 1; }
+          echo "Warnungen: $(grep -c 'warning:' "$RUNNER_TEMP/make.log" || true)"
+          cp c/build/pdex.elf "$SRC_DIR/pdex.elf"
+          arm-none-eabi-size c/build/pdex.elf | tee "$RUNNER_TEMP/size.txt"
+          find c/build -name '*.su' -exec cat {} + | sort -t$'\t' -k2 -n -r | head -10
+
+      - name: pdc (Beispiel-App)
+        run: |
+          set -euo pipefail
+          pdc --version
+          pdc "$SRC_DIR" "$PDX_NAME"
+          test -f "$PDX_NAME/main.pdz"
+          test -f "$PDX_NAME/pdxinfo"
+          test -f "$PDX_NAME/pdex.bin" || { echo "::error::pdex.bin (C-Teil) fehlt im pdx"; ls -la "$PDX_NAME"; exit 1; }
+          zip_name="Kern-Beispiel-${GITHUB_SHA::7}.pdx.zip"
+          zip -r -q -X "$zip_name" "$PDX_NAME"
+          if unzip -Z1 "$zip_name" | grep -v -F "$PDX_NAME/"; then
+            echo "::error::ZIP enthält Dateien außerhalb von $PDX_NAME/"; exit 1
+          fi
+          read -r text data bss _ < <(tail -1 "$RUNNER_TEMP/size.txt")
+          {
+            echo "### Kern-Beispiel"
+            echo "| Größe | Bytes |"
+            echo "|---|---|"
+            echo "| pdx gesamt | $(du -sb "$PDX_NAME" | cut -f1) |"
+            echo "| pdex.bin | $(stat -c %s "$PDX_NAME/pdex.bin") |"
+            echo "| pdex.elf text / data / bss | $text / $data / $bss |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "ZIP=$zip_name" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.ZIP }}
+          archive: false
+          retention-days: 14
+          if-no-files-found: error

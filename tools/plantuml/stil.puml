@@ -1,0 +1,48 @@
+' Gemeinsamer Stil für alle Diagramme (Spec 019, Verfassung Prinzip VIII).
+' Ziel: DIN A4 hochkant, höchstens 800 × 1200 px, lesbar gedruckt (Schrift nicht unter 8 pt).
+' Einbinden als letzte Include-Zeile nach dem C4-Teil: !include stil.puml
+' Gilt für C4-, Sequenz- und Zustandsdiagramme.
+
+skinparam dpi 96
+skinparam defaultFontName "DejaVu Sans"
+skinparam defaultFontSize 13
+skinparam shadowing false
+skinparam roundCorner 8
+skinparam wrapWidth 220
+skinparam maxMessageSize 220
+skinparam padding 2
+skinparam ArrowColor #5A6270
+skinparam ArrowFontColor #3A4250
+skinparam ArrowFontSize 12
+skinparam BackgroundColor #FFFFFF
+
+' Sequenzen: schmal und ruhig, Nummern helfen beim Verweisen im Text
+skinparam sequence {
+  ParticipantPadding 6
+  BoxPadding 6
+  LifeLineBorderColor #9AA3AF
+  ParticipantBorderColor #3B5B7A
+  ParticipantBackgroundColor #E8EEF4
+  ActorBorderColor #3B5B7A
+  ActorBackgroundColor #E8EEF4
+  GroupBorderColor #9AA3AF
+  GroupBackgroundColor #F4F6F8
+  DividerBackgroundColor #F4F6F8
+}
+skinparam note {
+  BackgroundColor #FFF8E1
+  BorderColor #C9B458
+}
+skinparam state {
+  BackgroundColor #E8EEF4
+  BorderColor #3B5B7A
+}
+
+' C4: von oben nach unten, ohne Stereotyp-Text, Legende nur bei Bedarf im Diagramm
+' (C4-Sequenz nicht: dort ist LAYOUT_TOP_DOWN ungültig; erkennbar an SHOW_FOOT_BOXES)
+!if %function_exists("SHOW_FOOT_BOXES")
+HIDE_STEREOTYPE()
+!elseif %function_exists("LAYOUT_TOP_DOWN")
+LAYOUT_TOP_DOWN()
+HIDE_STEREOTYPE()
+!endif

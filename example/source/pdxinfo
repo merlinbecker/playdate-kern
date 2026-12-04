@@ -1,0 +1,6 @@
+name=Kern-Beispiel
+author=Playdate-Kern
+description=Kleinste App mit dem Playdate-Kern: koppeln, aufnehmen, senden, Netztest
+bundleID=io.github.playdatekern.beispiel
+version=0.1.0
+buildNumber=1

@@ -3,9 +3,8 @@
     python quality.py ref.wav aufnahme.pdop stats.json [--min-spec 0.80] [--max-lsd 12] [--tol-ms 40]
 
 - Referenz: das Original-WAV mit FFT-Resampling auf 16 kHz (unabhängig vom Resampler im Kern).
-- Dekodiert wird mit dem Decoder des Servers (server/opusdec.py, ctypes gegen libopus). Der Ordner mit
-  opusdec.py kommt aus OPUSDEC_DIR; ohne die Variable sucht das Skript oberhalb des Kerns nach
-  server/opusdec.py (Spec 053: der Kern kennt das Repo der App nicht).
+- Dekodiert wird mit opusdec.py (ctypes gegen libopus). Ohne OPUSDEC_DIR die Kopie neben diesem Skript;
+  eine App kann mit OPUSDEC_DIR auf den Decoder ihres Servers zeigen und prüft dann diesen.
 - Dauer: dekodiert gegen Referenz, höchstens --tol-ms Abweichung (Rahmen auf 20 ms aufgefüllt).
 - Ausrichtung per Kreuzkorrelation (Verzögerung von Tiefpass und Codec, höchstens 60 ms).
 - Maße: Korrelation der Wellenform (nur Bericht; SILK erhält die Wellenform nicht genau),
@@ -28,11 +27,10 @@ import numpy as np
 def opusdec_dir():
     env = os.environ.get("OPUSDEC_DIR")
     if env:
+        if not (Path(env) / "opusdec.py").is_file():
+            sys.exit(f"opusdec.py fehlt in OPUSDEC_DIR={env}")
         return Path(env)
-    for up in Path(__file__).resolve().parents:
-        if (up / "server" / "opusdec.py").is_file():
-            return up / "server"
-    sys.exit("opusdec.py nicht gefunden: OPUSDEC_DIR setzen")
+    return Path(__file__).resolve().parent
 
 
 sys.path.insert(0, str(opusdec_dir()))

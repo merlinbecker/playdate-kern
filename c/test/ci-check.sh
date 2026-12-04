@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CI-Prüfung des Opus-Kerns unter Linux (Spec 049, in Pocket Concierge: Workflow pdx-build.yml, Job opus-linux).
+# CI-Prüfung des Opus-Kerns unter Linux (Spec 049; Workflow ci.yml, Job opus-linux).
 #   ci-check.sh <Arbeitsordner> <python mit numpy>
 # Erwartet: <kern>/c/test/build/opusrec_test, espeak-ng, libopus0. Schreibt den Bericht nach
 # $GITHUB_STEP_SUMMARY (ohne CI nach stdout). Exit 1, wenn eine Grenze verletzt ist.
@@ -22,7 +22,7 @@ espeak-ng -v de -s 150 -w "$work/probe.wav" "$text"
   echo "### Opus-Kern unter Linux (Spec 049)"
   echo ""
   echo "Sprachprobe: espeak-ng, deutsch, 22,05 kHz, im Prüfstand auf 44,1 kHz gebracht (wie das Mikrofon),"
-  echo "dann derselbe Weg wie auf dem Gerät (Ring, Tiefpass, 16 kHz, Opus). Dekodiert mit server/opusdec.py."
+  echo "dann derselbe Weg wie auf dem Gerät (Ring, Tiefpass, 16 kHz, Opus). Dekodiert mit opusdec.py (${OPUSDEC_DIR:-Prüfstand})."
   echo ""
 } >> "$out"
 

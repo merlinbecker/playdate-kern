@@ -1,0 +1,5 @@
+# PlantUML für CI und Server (Spec 019): MIT-Variante, Version und SHA-256 festgelegt.
+# Ändern: neue Version von Maven Central laden, SHA-256 bilden, beide Zeilen anpassen.
+PLANTUML_VERSION=1.2026.10
+PLANTUML_URL=https://repo1.maven.org/maven2/net/sourceforge/plantuml/plantuml-mit/1.2026.10/plantuml-mit-1.2026.10.jar
+PLANTUML_SHA256=b0387a5d8edf062a288017fa1b52aa1774ae6f7e90705194eaecff5ab8b80662
