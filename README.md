@@ -136,4 +136,4 @@ Der C-Teil linkt libopus 1.5.2 (BSD-3-Clause, Xiph.Org Foundation u. a.) statisc
 
 ## Lizenz des Kerns
 
-Noch keine Lizenzdatei (wie in Pocket Concierge); die Wahl trifft der Eigentümer des Repos.
+MIT, siehe [LICENSE](LICENSE). libopus bleibt unter BSD-3-Clause (verträglich mit MIT), Hinweis in [`docs/third-party/libopus.md`](docs/third-party/libopus.md); dieser Hinweis gehört zu jedem weitergegebenen `.pdx`.
