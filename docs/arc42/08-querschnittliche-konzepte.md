@@ -18,6 +18,12 @@ Ohne C-Teil, bei Fehler beim Start oder während der Aufnahme nimmt der Kern PCM
 
 Kurze Berichte (höchstens 8 Schlüssel) an `diagPath`: Upload-Fehler höchstens einmal je Minute, Absturz, Netztest. Kein Inhalt der Aufnahme.
 
+`Net.info()` beschreibt die laufende Anfrage, `Net.last` die letzte: Pfad, Phase (`verbinden`, `kopf`, `body`, `fertig`, `fehler`, dazu `at`: wo sie endete), Bytes empfangen und erwartet, Status, Dauer, Fehler. Apps zeigen das an und schicken es bei Bedarf selbst an `diagPath` (Spec 002).
+
+## Empfang
+
+Der Kern verlässt sich nicht allein auf die Callbacks des SDK (Spec 002): `Net.update` liest jeden Frame, was ankommt; ist die angekündigte Länge ganz da, endet die Anfrage nach 1 s auch ohne Abschluss-Callback (die Verbindung wird dann neu aufgebaut, damit ein verspäteter Callback keine fremde Anfrage beendet). Der Wächter zählt ab dem letzten empfangenen Stück. So scheitern große Antworten nicht an einem fehlenden Callback oder an einer festen Gesamtzeit.
+
 ## Einbinden
 
 Submodul unter `<app>/kern`, symbolischer Link `source/kern → ../kern/lua`, `import "kern/…"`. Hat die App eigenen C-Code, setzt sie `KERN_APP_EVENTHANDLER` und ruft `kern_opusrec_event` aus ihrem `eventHandler`.
