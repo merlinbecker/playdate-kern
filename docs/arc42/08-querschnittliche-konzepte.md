@@ -24,6 +24,8 @@ Kurze Berichte (höchstens 8 Schlüssel) an `diagPath`: Upload-Fehler höchstens
 
 Der Kern verlässt sich nicht allein auf die Callbacks des SDK (Spec 002): `Net.update` liest jeden Frame, was ankommt; ist die angekündigte Länge ganz da, endet die Anfrage nach 1 s auch ohne Abschluss-Callback (die Verbindung wird dann neu aufgebaut, damit ein verspäteter Callback keine fremde Anfrage beendet). Der Wächter zählt ab dem letzten empfangenen Stück. So scheitern große Antworten nicht an einem fehlenden Callback oder an einer festen Gesamtzeit.
 
+Am Gerät riss der Empfang trotzdem nach ~10,8 KB ab (Spec 003). Große Dateien holt `Net.fetch` deshalb in Teilen zu 8 KB mit `Range` über die gehaltene Verbindung, setzt sie zusammen und prüft die Länge gegen `Content-Range`. Ab dem zweiten Teil sichert `If-Range` mit dem ETag ab, dass alle Teile aus derselben Fassung stammen; kennt der Server keine Ranges, gilt die ganze Antwort.
+
 ## Einbinden
 
 Submodul unter `<app>/kern`, symbolischer Link `source/kern → ../kern/lua`, `import "kern/…"`. Hat die App eigenen C-Code, setzt sie `KERN_APP_EVENTHANDLER` und ruft `kern_opusrec_event` aus ihrem `eventHandler`.

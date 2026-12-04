@@ -40,19 +40,32 @@
 --   * Net.info() beschreibt die laufende bzw. letzte Anfrage (Pfad, Phase, Bytes empfangen/erwartet, Status,
 --     Dauer, Fehler) für Anzeige und Diagnose. Phasen: verbinden, kopf, body, fertig, fehler; at: die Phase,
 --     in der eine abgeschlossene Anfrage endete (wo sie hing).
+--
+-- Spec 003 (Teilabruf): Am Gerät kamen auch mit Spec 002 von 12 608 Bytes nur 10 818 an, danach nichts mehr;
+-- keine Antwort über ~10,8 KB kam je ganz an. Net.fetch holt eine Datei deshalb in Teilen zu PART_SIZE (8 KB)
+-- mit `Range: bytes=a-b` über die gehaltene Verbindung, setzt sie zusammen und prüft die Länge gegen
+-- Content-Range. Ab dem zweiten Teil steht `If-Range: <ETag>`: Ändert sich die Datei mittendrin, schickt der
+-- Server sie ganz (200), und Net.fetch nimmt diese. Kennt der Server keine Ranges (200 auf den ersten Teil),
+-- gilt die ganze Antwort. Ein gescheiterter Teil wird bis PART_TRIES-mal wiederholt (neue Verbindung).
+-- Net.busy bleibt über alle Teile gesetzt; der nächste Teil startet aus Net.update (nie aus einem Callback).
+-- Dazu: Lesepuffer des SDK auf READ_BUFFER (setReadBufferSize, wenn vorhanden).
 
 Net = { busy = false, enabled = false, lastError = nil, unauthorized = false, opened = 0 }
 
 local IDLE_MS <const> = 20000      -- länger unbenutzt: lieber neu aufbauen als auf eine tote Verbindung senden
 local WATCHDOG_MS <const> = 60000  -- so lange ohne neues Byte (und ohne Callback): gescheitert (Spec 002: ab letztem Stück)
 local MAX_MS <const> = 600000      -- Obergrenze je Anfrage, auch wenn noch tröpfelnd Daten kommen
-local FINISH_GRACE_MS <const> = 1000  -- alles da, aber kein Abschluss-Callback: so lange warten, dann selbst abschließen
+local FINISH_GRACE_MS <const> = 1000
+local READ_BUFFER <const> = 32768    -- Spec 003: Lesepuffer des SDK (setReadBufferSize, Bytes)
+local PART_TRIES <const> = 3         -- Spec 003: Versuche je Teil  -- alles da, aber kein Abschluss-Callback: so lange warten, dann selbst abschließen
 local READ_TIMEOUT_S <const> = 30  -- Lua-API: Sekunden (C-API: ms); SDK-Vorgabe 1 s
 local WAKE_MS <const> = 5000       -- setEnabled(true) höchstens so oft
 local HOLD_MS <const> = 60000      -- nach dem Leeren des Puffers so lange offen halten
 local WARM_MS <const> = 20000      -- beim Vorwärmen so oft eine kleine Anfrage
 Net.IDLE_MS, Net.HOLD_MS, Net.WARM_MS = IDLE_MS, HOLD_MS, WARM_MS
 Net.WATCHDOG_MS, Net.MAX_MS, Net.FINISH_GRACE_MS = WATCHDOG_MS, MAX_MS, FINISH_GRACE_MS
+Net.PART_SIZE = 8192  -- Spec 003: Größe eines Teils bei Net.fetch (nie über ~10 KB, siehe Befund)
+Net.PART_TRIES = PART_TRIES
 Net.early = 0         -- Anfragen, die ohne Abschluss-Callback über die Länge abgeschlossen wurden
 Net.last = nil        -- Zustand der letzten abgeschlossenen Anfrage (siehe Net.info)
 Net.holdUntil = 0
@@ -63,6 +76,7 @@ function Net.reason() return Kern.config.netReason end
 
 local cached = nil    -- { conn, key, lastUsed }
 local current = nil   -- laufende Anfrage { finish, started }
+local fetching = nil  -- laufender Teilabruf (Net.fetch)
 
 local function now() return playdate.getCurrentTimeMilliseconds() end
 
@@ -120,6 +134,7 @@ local function connection()
   if conn.setConnectTimeout then conn:setConnectTimeout(10) end
   if conn.setReadTimeout then conn:setReadTimeout(READ_TIMEOUT_S) end   -- Spec 048: statt 1 s
   if conn.setKeepAlive then conn:setKeepAlive(true) end
+  if conn.setReadBufferSize then pcall(conn.setReadBufferSize, conn, READ_BUFFER) end   -- Spec 003
   cached = { conn = conn, key = key, lastUsed = t }
   -- Schließt der Server die Verbindung zwischen zwei Anfragen, nur vergessen
   conn:setConnectionClosedCallback(function()
@@ -130,8 +145,14 @@ end
 
 -- cb(ok, status, body, headers); status 0 = keine Verbindung (lastError sagt warum).
 -- extra: zusätzliche Kopfzeilen, z. B. {["X-PDC-Format"] = "tiles-1"} (Spec 042)
+local start
+
 function Net.request(method, path, body, cb, extra)
   if Net.busy then return false end
+  return start(method, path, body, cb, extra, nil)
+end
+
+start = function(method, path, body, cb, extra, fetch)
   if not Config.server then
     Net.lastError = "keine Serveradresse"
     cb(false, 0, nil)
@@ -148,7 +169,8 @@ function Net.request(method, path, body, cb, extra)
   if Config.token then headers["X-Token"] = Config.token end
   for k, v in pairs(extra or {}) do headers[k] = v end
   local req = { started = now(), conn = conn, parts = {}, path = path, method = method, got = 0,
-                lastData = now(), phase = "verbinden", status = 0, want = nil, fullAt = nil, err = nil }
+                lastData = now(), phase = "verbinden", status = 0, want = nil, fullAt = nil, err = nil,
+                fetch = fetch }
   current = req
   -- Erwartete Länge: Content-Length, sonst getProgress (gesamt), sonst nil
   local function expected()
@@ -256,6 +278,11 @@ end
 -- Jeden Frame: Daten abholen (Spec 002: nicht nur im Callback), fertige Antworten ohne Abschluss-Callback
 -- abschließen, und eine Anfrage, bei der WATCHDOG_MS lang nichts mehr ankam, als gescheitert beenden.
 function Net.update()
+  if not current and fetching and fetching.next then   -- Spec 003: nächster Teil
+    fetching.next = false
+    Net.busy = false
+    fetching.send()
+  end
   local req = current
   if req then
     local t = now()
@@ -280,9 +307,86 @@ end
 -- { path, method, phase, at, got, want, status, ms, err, early }; at: Phase beim Ende (nur abgeschlossene)
 function Net.info(req)
   req = req or current
-  if not req then return Net.last end
-  return { path = req.path, method = req.method, phase = req.phase, at = req.at, got = req.got, want = req.want,
-           status = req.status, ms = req.ms or (now() - req.started), err = req.err, early = req.early or false }
+  if not req then
+    local f = fetching                    -- zwischen zwei Teilen
+    if f then
+      return { path = f.path, method = "GET", phase = "body", got = f.got, want = f.total, status = 206,
+               ms = now() - f.started, early = false, part = f.part }
+    end
+    return Net.last
+  end
+  local i = { path = req.path, method = req.method, phase = req.phase, at = req.at, got = req.got, want = req.want,
+              status = req.status, ms = req.ms or (now() - req.started), err = req.err, early = req.early or false }
+  local f = req.fetch
+  if f then                               -- Teilabruf: Summe über alle Teile
+    i.got = f.got + (req.got or 0)
+    i.want = f.total or req.want
+    i.ms = (req.ms and (req.started + req.ms) or now()) - f.started
+    i.part = f.part
+  end
+  return i
+end
+
+-- Spec 003: Datei in Teilen holen (siehe Kopf). cb(ok, status, body, headers) wie Net.request; bei Erfolg
+-- status 200 und headers mit ETag und Content-Length der ganzen Datei. extra: Kopfzeilen für den ersten Teil
+-- (z. B. If-None-Match; 304 wird durchgereicht). false, wenn Net belegt ist.
+function Net.fetch(path, cb, extra)
+  if Net.busy then return false end
+  local f = { path = path, cb = cb, extra = extra, parts = {}, got = 0, total = nil, etag = nil, part = 1,
+              tries = 0, started = now(), next = false }
+  fetching = f
+  Net.busy = true
+  local function done(ok, status, body, headers, msg)
+    if fetching ~= f then return end
+    fetching = nil
+    Net.busy = false
+    if msg then
+      Net.lastError = msg
+      if Net.last then Net.last.err, Net.last.phase = msg, "fehler" end
+    end
+    cb(ok, status, body, headers)
+  end
+  local function sendPart()
+    local h = {}
+    if f.part == 1 then for k, v in pairs(f.extra or {}) do h[k] = v end end
+    h["Range"] = string.format("bytes=%d-%d", f.got, f.got + Net.PART_SIZE - 1)
+    if f.etag and f.part > 1 then h["If-Range"] = f.etag end
+    start("GET", path, nil, function(ok, status, body, rh)
+      if fetching ~= f then return end
+      if status == 206 then
+        local a, b, total = tostring(Net.header(rh, "Content-Range") or ""):match("bytes%s+(%d+)%-(%d+)/(%d+)")
+        a, b, total = tonumber(a), tonumber(b), tonumber(total)
+        if not a or a ~= f.got or #(body or "") ~= b - a + 1 or (f.total and total ~= f.total) then
+          return done(false, 0, nil, nil, "Teil passt nicht")
+        end
+        f.total, f.etag = total, f.etag or Net.header(rh, "ETag")
+        f.parts[#f.parts + 1] = body
+        f.got, f.tries = f.got + #body, 0
+        if f.got >= f.total then
+          local data = table.concat(f.parts)
+          f.parts = nil
+          if #data ~= f.total then return done(false, 0, nil, nil, "Länge stimmt nicht") end
+          if Net.last then Net.last.got, Net.last.want, Net.last.path = f.total, f.total, path end
+          return done(true, 200, data, { ETag = f.etag, ["Content-Length"] = tostring(f.total) })
+        end
+        f.part = f.part + 1
+        f.next = true
+        Net.busy = true                      -- reserviert bis zum nächsten Teil (aus Net.update)
+        return
+      end
+      if status == 0 and f.tries + 1 < PART_TRIES then
+        f.tries = f.tries + 1                -- Teil noch einmal (die Verbindung ist schon verworfen)
+        f.next = true
+        Net.busy = true
+        return
+      end
+      -- 200 (kein Range bzw. Datei geändert), 304, 4xx/5xx, endgültig gescheitert: durchreichen
+      done(ok, status, body, rh)
+    end, h, f)
+  end
+  f.send = sendPart
+  sendPart()
+  return true
 end
 
 -- Ist die gemerkte Verbindung zu lange unbenutzt? (IDLE_MS, nach Net.hold bis HOLD_MS)
