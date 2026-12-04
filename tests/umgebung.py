@@ -45,14 +45,14 @@ local function newConn(server, port, ssl)
   function c:setKeepAlive(f) self.keepAlive = f end
   function c:setRequestCompleteCallback(f) self.complete = f end
   function c:setConnectionClosedCallback(f) self.onClosed = f end
-  local function send(self, method, path, body)
-    self.requests[#self.requests + 1] = { method = method, path = path, body = body }
+  local function send(self, method, path, body, h)
+    self.requests[#self.requests + 1] = { method = method, path = path, body = body, headers = h }
     self.status, self.body = nil, ""
     return true
   end
-  function c:get(path, h) return send(self, "GET", path) end
-  function c:post(path, h, body) return send(self, "POST", path, body) end
-  function c:query(method, path, h, body) return send(self, method, path, body) end
+  function c:get(path, h) return send(self, "GET", path, nil, h) end
+  function c:post(path, h, body) return send(self, "POST", path, body, h) end
+  function c:query(method, path, h, body) return send(self, method, path, body, h) end
   function c:getResponseStatus() return self.status end
   function c:getBytesAvailable() return #self.body end
   function c:read(n) local d = self.body:sub(1, n); self.body = self.body:sub(n + 1); return d end

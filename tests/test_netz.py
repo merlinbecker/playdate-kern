@@ -430,3 +430,101 @@ def test_info_after_normal_completion(env):
     c.respond(c, 200, "{}")
     i = g.Net.info()
     assert i.phase == "fertig" and i.got == 2 and i.ms == 700 and i.path == "/a" and i.early is False
+
+
+# Spec 003: Teilabruf mit Range über die gehaltene Verbindung
+
+def _range_server(env, data, etag='"e1"', ranges=True):
+    """Beantwortet die letzte Anfrage der ersten Verbindung wie der Server (206 bzw. 200)."""
+    g = env.globals()
+
+    def answer():
+        c = g.HTTP.conns[len(g.HTTP.conns)]
+        req = c.requests[len(c.requests)]
+        h = dict(req.headers) if req.headers else {}
+        rng = h.get("Range")
+        if ranges and rng:
+            a, b = (int(x) for x in rng.removeprefix("bytes=").split("-"))
+            b = min(b, len(data) - 1)
+            c.headers = env.table_from({"Content-Range": f"bytes {a}-{b}/{len(data)}", "ETag": etag,
+                                        "Content-Length": str(b - a + 1)})
+            c.respond(c, 206, data[a:b + 1])
+        else:
+            c.headers = env.table_from({"ETag": etag, "Content-Length": str(len(data))})
+            c.respond(c, 200, data)
+        return h
+    return answer
+
+
+def test_fetch_in_parts_assembles_and_checks_length(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body, h) GOT[#GOT + 1] = {ok = ok, st = st, body = body, h = h} end")
+    data = "".join(chr(65 + i % 26) for i in range(20000))
+    answer = _range_server(env, data)
+    assert g.Net.fetch("/p/gross.json", cb, env.table_from({"If-None-Match": '"alt"'})) is True
+    assert g.Net.busy is True and g.Net.request("GET", "/x", None, cb) is False
+    h1 = answer()
+    assert h1["Range"] == "bytes=0-8191" and h1["If-None-Match"] == '"alt"' and "If-Range" not in h1
+    assert g.Net.busy is True                        # reserviert zwischen den Teilen
+    i = g.Net.info()
+    assert i.got == 8192 and i.want == 20000 and i.path == "/p/gross.json"
+    g.Net.update()                                   # zweiter Teil aus Net.update
+    h2 = answer()
+    assert h2["Range"] == "bytes=8192-16383" and h2["If-Range"] == '"e1"' and "If-None-Match" not in h2
+    g.Net.update()
+    answer()
+    assert g.Net.busy is False and len(g.GOT) == 1
+    r = g.GOT[1]
+    assert r.ok is True and r.st == 200 and r.body == data
+    assert g.Net.header(r.h, "ETag") == '"e1"' and g.Net.header(r.h, "Content-Length") == "20000"
+    assert g.Net.opened == 1 and len(g.HTTP.conns[1].requests) == 3   # eine Verbindung für alle Teile
+    assert g.Net.last.got == 20000 and g.Net.last.want == 20000
+
+
+def test_fetch_without_range_support_and_304(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st, body = body} end")
+    _range_server(env, "abc", ranges=False)
+    g.Net.fetch("/p/a.json", cb)
+    _range_server(env, "abc", ranges=False)()
+    assert g.GOT[1].ok is True and g.GOT[1].st == 200 and g.GOT[1].body == "abc"
+    g.Net.fetch("/p/a.json", cb, env.table_from({"If-None-Match": '"e1"'}))
+    c = g.HTTP.conns[1]
+    c.respond(c, 304, "")
+    assert g.GOT[2].ok is False and g.GOT[2].st == 304 and g.Net.busy is False
+
+
+def test_fetch_retries_part_then_fails_with_totals(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st} end")
+    data = "x" * 12608
+    answer = _range_server(env, data)
+    g.Net.fetch("/p/manifest.json", cb)
+    answer()                                         # erster Teil gut
+    for k in range(g.Net.PART_TRIES):
+        g.Net.update()
+        c = g.HTTP.conns[len(g.HTTP.conns)]
+        c.respond(c, 0, "")                          # zweiter Teil scheitert
+    assert len(g.GOT) == 1 and g.GOT[1].ok is False and g.GOT[1].st == 0 and g.Net.busy is False
+    assert g.Net.last.got == 8192 and g.Net.last.want == 12608 and g.Net.last.path == "/p/manifest.json"
+    # zweiter Versuch nach Wiederholung: geht durch
+    g.Net.fetch("/p/manifest.json", cb)
+    answer()
+    g.Net.update()
+    answer()
+    assert g.GOT[2].ok is True
+
+
+def test_fetch_file_changed_midway_takes_full_200(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st, body = body} end")
+    _range_server(env, "a" * 10000)
+    g.Net.fetch("/p/w.json", cb)
+    _range_server(env, "a" * 10000)()
+    g.Net.update()
+    _range_server(env, "neu", etag='"e2"', ranges=False)()   # If-Range passt nicht: ganze neue Datei
+    assert g.GOT[1].ok is True and g.GOT[1].body == "neu"

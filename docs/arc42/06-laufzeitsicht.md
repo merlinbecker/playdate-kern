@@ -64,6 +64,29 @@ end
 
 Warum so: Am Gerät blieb bei 12,6 KB der Abschluss-Callback aus, und der Wächter brach nach 60 s ab Start ab. Die Bytes zu zählen und die Länge zu kennen macht den Kern davon unabhängig, und die Diagnose zeigt, wo es hängt (Spec 002).
 
+## Eine große Datei in Teilen
+
+```plantuml
+@startuml
+!include stil.puml
+autonumber
+participant App
+participant Net
+participant Server
+App -> Net : fetch(Pfad, If-None-Match)
+Net -> Server : GET Range bytes=0-8191
+Server --> Net : 206, Content-Range 0-8191/12608, ETag
+loop bis alles da
+  Net -> Server : GET Range nächster Teil, If-Range ETag
+  Server --> Net : 206 (oder 200: Datei geändert)
+end
+Net -> Net : zusammensetzen, Länge prüfen
+Net --> App : cb(ok, 200, Datei, ETag)
+@enduml
+```
+
+Warum so: Keine Antwort über ~10,8 KB kam am Gerät ganz an. Teile zu 8 KB bleiben sicher darunter, und die Längenprüfung macht einen Abriss sichtbar statt still (Spec 003).
+
 ## Kopplung
 
 Die App ruft `Pairing.begin()`. Der Kern fragt einen Code an (`POST {pairPath}`), zeigt ihn über `drawScreen(spec)` und fragt alle paar Sekunden nach (`{pairPollPath}`). Bestätigt der Nutzer den Code auf dem Server, kommt der Geräteschlüssel zurück und landet im Datastore.

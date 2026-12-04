@@ -9,3 +9,4 @@
 | Apps hängen an den Vorgaben | Eine geänderte Vorgabe ändert stumm das Verhalten einer App | Vorgaben nur mit Spec ändern (Verfassung II). |
 | Checkout ohne symbolische Links | `import "kern/…"` findet nichts | README: `lua/` nach `source/kern/` kopieren. |
 | Abschluss-Callback des SDK bleibt bei großen Antworten aus (Ursache unbekannt) | Anfrage hängt bis zum Wächter | Ende über `Content-Length`, Wächter ab letztem Stück, `Net.info`/`Net.early` als Diagnose; Ursache mit der Hardware-Probe klären (Spec 002). |
+| Empfang reißt am Gerät nach ~10,8 KB ab (Ursache im SDK unbekannt) | Große Dateien kommen nie an | `Net.fetch` in Teilen zu 8 KB mit Range; je Teil eine Anfrage mehr (Spec 003). |
