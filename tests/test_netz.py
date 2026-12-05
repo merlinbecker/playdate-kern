@@ -528,3 +528,158 @@ def test_fetch_file_changed_midway_takes_full_200(env):
     g.Net.update()
     _range_server(env, "neu", etag='"e2"', ranges=False)()   # If-Range passt nicht: ganze neue Datei
     assert g.GOT[1].ok is True and g.GOT[1].body == "neu"
+
+
+# Spec 004: Stillstand im Teilabruf, Schluss-Modus, Schließen als Ende eines Teils
+
+def _head_only(env, data, n, close=False):
+    """Letzte Anfrage: Kopf (206, Content-Range des verlangten Teils) und nur n Bytes Körper, kein Abschluss.
+    close: danach schließt der Server die Verbindung."""
+    g = env.globals()
+    c = g.HTTP.conns[len(g.HTTP.conns)]
+    req = c.requests[len(c.requests)]
+    h = dict(req.headers)
+    a, b = (int(x) for x in h["Range"].removeprefix("bytes=").split("-"))
+    b = min(b, len(data) - 1)
+    c.status = 206
+    c.headers = env.table_from({"Content-Range": f"bytes {a}-{b}/{len(data)}", "ETag": '"e1"',
+                                "Content-Length": str(b - a + 1)})
+    c.body = data[a:a + n]
+    if close:
+        c.serverClose(c)
+    return c, h
+
+
+def test_fetch_part_stalls_then_continues_with_connection_close(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st, body = body} end")
+    data = "".join(chr(65 + i % 26) for i in range(20000))
+    answer = _range_server(env, data)
+    assert g.Net.STALL_MS == 4000 and g.Net.closeParts is False
+    g.Net.fetch("/p/gross.json", cb)
+    c1, h1 = _head_only(env, data, 6656)
+    assert "Connection" not in h1 and c1.keepAlive is True
+    g.NOW = 1000
+    g.Net.update()                                   # Kopf und 6656 Bytes da, dann nichts mehr
+    assert g.Net.busy is True and g.Net.info().got == 6656
+    g.NOW = 1000 + g.Net.STALL_MS                    # noch nicht
+    g.Net.update()
+    assert g.Net.info().part == 1
+    g.NOW = 1000 + g.Net.STALL_MS + 1
+    g.Net.update()                                   # Stillstand: Teil endet mit dem Empfangenen
+    assert c1.closed == 1 and g.Net.early == 0 and len(g.GOT) == 0
+    i = g.Net.info()
+    assert i.got == 6656 and i.stalls == 1 and i.close is True and g.Net.closeParts is True
+    g.Net.update()                                   # nächster Teil ab dem tatsächlichen Stand
+    c2 = g.HTTP.conns[2]
+    assert c2.keepAlive is False
+    h2 = answer()
+    assert h2["Range"] == "bytes=6656-14847" and h2["Connection"] == "close" and h2["If-Range"] == '"e1"'
+    assert c2.closed == 1                            # Schluss-Modus: Verbindung nicht gehalten
+    g.Net.update()
+    h3 = answer()
+    assert g.HTTP.conns[3].keepAlive is False and h3["Connection"] == "close" and h3["Range"] == "bytes=14848-23039"
+    assert len(g.GOT) == 1 and g.GOT[1].ok is True and g.GOT[1].st == 200 and g.GOT[1].body == data
+    last = g.Net.last
+    assert last.got == 20000 and last.want == 20000 and last.stalls == 1 and last.close is True
+    assert g.Net.opened == 3 and g.Net.busy is False
+    # Net.closeParts: der nächste Abruf startet gleich im Schluss-Modus
+    g.Net.fetch("/p/klein.json", cb)
+    c4 = g.HTTP.conns[4]
+    h4 = _range_server(env, "kurz")()
+    assert c4.keepAlive is False and h4["Connection"] == "close"
+    assert g.GOT[2].ok is True and g.GOT[2].body == "kurz"
+    assert g.Net.last.stalls == 0 and g.Net.last.close is True
+
+
+def test_fetch_server_close_after_full_part_is_success(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st, body = body} end")
+    data = "z" * 10000
+    g.Net.closeParts = True
+    g.Net.fetch("/p/w.json", cb)
+    c1, h1 = _head_only(env, data, 8192, close=True)  # ganzer Teil, dann schließt der Server
+    assert h1["Connection"] == "close" and c1.keepAlive is False
+    assert len(g.GOT) == 0 and g.Net.info().got == 8192 and g.Net.info().stalls == 0
+    g.Net.update()
+    _head_only(env, data, 1808, close=True)
+    assert len(g.GOT) == 1 and g.GOT[1].ok is True and g.GOT[1].body == data
+    assert g.Net.last.stalls == 0 and g.Net.last.close is True and g.Net.last.phase == "fertig"
+    # Schließen mitten im Teil: kürzerer Teil, weiter ab dem Stand
+    g.Net.fetch("/p/w.json", cb)
+    _head_only(env, data, 5000, close=True)
+    g.Net.update()
+    assert g.HTTP.conns[len(g.HTTP.conns)].requests[1].headers["Range"] == "bytes=5000-13191"
+    _range_server(env, data)()
+    assert g.GOT[2].ok is True and g.GOT[2].body == data and g.Net.last.stalls == 1
+
+
+def test_fetch_stall_without_body_retries_then_fails(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st, body = body} end")
+    data = "y" * 12608
+    g.Net.fetch("/p/manifest.json", cb)
+    t = 0
+    for k in range(g.Net.PART_TRIES):
+        if k:
+            g.Net.update()                           # Wiederholung aus Net.update
+        _, h = _head_only(env, data, 0)
+        assert h["Range"] == "bytes=0-8191"
+        if k:
+            assert h["Connection"] == "close"
+        t += 1000
+        g.NOW = t
+        g.Net.update()                               # Kopf da, kein Byte Körper
+        t += g.Net.STALL_MS + 1
+        g.NOW = t
+        g.Net.update()
+    assert len(g.GOT) == 1 and g.GOT[1].ok is False and g.GOT[1].st == 0 and g.Net.busy is False
+    last = g.Net.last
+    assert last.err == "Stillstand" and last.phase == "fehler" and g.Net.lastError == "Stillstand"
+    assert last.stalls == g.Net.PART_TRIES and last.close is True and last.got == 0 and last.want == 12608
+
+
+def test_fetch_short_200_is_not_passed_on(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st, body = body} end")
+    g.Net.fetch("/p/a.json", cb)                     # Server ohne Ranges, Antwort bleibt stehen
+    c = g.HTTP.conns[1]
+    c.status, c.body = 200, "a" * 6000
+    c.headers = env.table_from({"Content-Length": "9000", "ETag": '"e1"'})
+    g.Net.update()
+    g.NOW = g.Net.STALL_MS + 1
+    g.Net.update()
+    assert len(g.GOT) == 0 and g.Net.info().stalls == 1
+    g.Net.update()
+    _range_server(env, "a" * 9000, ranges=False)()
+    assert g.GOT[1].ok is True and len(g.GOT[1].body) == 9000
+
+
+def test_request_not_ended_by_stall_and_close_stays_error(env):
+    g = env.globals()
+    run(env, "GOT = {}")
+    cb = env.rt.eval("function(ok, st, body) GOT[#GOT + 1] = {ok = ok, st = st, body = body} end")
+    g.Net.closeParts = True                          # gilt nur für Teilabrufe
+    g.Net.request("GET", "/gross", None, cb)
+    c = g.HTTP.conns[1]
+    assert c.keepAlive is True and "Connection" not in dict(c.requests[1].headers)
+    c.status, c.body = 200, "x" * 6656
+    c.headers = env.table_from({"Content-Length": "8192"})
+    g.Net.update()
+    g.NOW = g.Net.STALL_MS * 3                       # Stillstand: kein Abbruch, nur der Wächter
+    g.Net.update()
+    assert g.Net.busy is True and len(g.GOT) == 0
+    i = g.Net.info()
+    assert i.stalls is None and i.close is None
+    g.NOW = g.Net.WATCHDOG_MS + 1
+    g.Net.update()
+    assert g.GOT[1].ok is False and g.Net.lastError == "Zeitüberschreitung"
+    g.Net.request("GET", "/gross", None, cb)
+    c2 = g.HTTP.conns[2]
+    c2.status, c2.body = 200, "x" * 100
+    c2.serverClose(c2)                               # Schließen bleibt bei Net.request ein Fehler
+    assert len(g.GOT) == 2 and g.GOT[2].ok is False and g.Net.busy is False
