@@ -1,6 +1,6 @@
 # 8. Querschnittliche Konzepte
 
-> Teil der [Architektur nach arc42](README.md). Stand: 2026-12-04.
+> Teil der [Architektur nach arc42](README.md). Stand: 2026-12-05.
 
 ## Konfiguration
 
@@ -25,6 +25,8 @@ Kurze Berichte (höchstens 8 Schlüssel) an `diagPath`: Upload-Fehler höchstens
 Der Kern verlässt sich nicht allein auf die Callbacks des SDK (Spec 002): `Net.update` liest jeden Frame, was ankommt; ist die angekündigte Länge ganz da, endet die Anfrage nach 1 s auch ohne Abschluss-Callback (die Verbindung wird dann neu aufgebaut, damit ein verspäteter Callback keine fremde Anfrage beendet). Der Wächter zählt ab dem letzten empfangenen Stück. So scheitern große Antworten nicht an einem fehlenden Callback oder an einer festen Gesamtzeit.
 
 Am Gerät riss der Empfang trotzdem nach ~10,8 KB ab (Spec 003). Große Dateien holt `Net.fetch` deshalb in Teilen zu 8 KB mit `Range` über die gehaltene Verbindung, setzt sie zusammen und prüft die Länge gegen `Content-Range`. Ab dem zweiten Teil sichert `If-Range` mit dem ETag ab, dass alle Teile aus derselben Fassung stammen; kennt der Server keine Ranges, gilt die ganze Antwort.
+
+Auch ein Teil von 8 KB blieb am Gerät vor dem Ende stehen (Spec 004). Für Teilabrufe gilt deshalb eine kurze Frist: Kommt nach dem Kopf 4 s lang kein Byte, endet der Teil mit dem Empfangenen, und der nächste Range beginnt beim tatsächlichen Stand. Danach holt der Kern jeden Teil über eine eigene Verbindung mit `Connection: close`, weil die Bytes offenbar erst beim Verbindungsende durchkommen; das Schließen durch den Server ist dann das reguläre Ende eines Teils. Für gewöhnliche Anfragen ändert sich nichts: Dort kann eine lange Pause berechtigt sein (Server rechnet), und ein Schließen mitten in der Antwort bleibt ein Fehler. Die Richtigkeit sichert allein die Längenprüfung von `Net.fetch`; `stalls` und `close` in `Net.info`/`Net.last` machen sichtbar, wie oft das greift.
 
 ## Einbinden
 

@@ -1,6 +1,6 @@
 # 6. Laufzeitsicht
 
-> Teil der [Architektur nach arc42](README.md). Stand: 2026-12-04.
+> Teil der [Architektur nach arc42](README.md). Stand: 2026-12-05.
 
 ## Eine Aufnahme vom Tastendruck bis zur Bestätigung
 
@@ -86,6 +86,34 @@ Net --> App : cb(ok, 200, Datei, ETag)
 ```
 
 Warum so: Keine Antwort über ~10,8 KB kam am Gerät ganz an. Teile zu 8 KB bleiben sicher darunter, und die Längenprüfung macht einen Abriss sichtbar statt still (Spec 003).
+
+## Ein Teil bleibt stehen
+
+```plantuml
+@startuml
+!include stil.puml
+autonumber
+participant App
+participant Net
+participant "SDK http" as SDK
+participant Server
+App -> Net : fetch(Pfad)
+Net -> SDK : GET Range bytes=0-8191 (Keep-alive)
+Server --> SDK : 206, 8192 Bytes
+SDK --> Net : Kopf und 6656 Bytes, dann nichts
+Net -> Net : 4 s ohne Byte: Teil endet mit 6656 Bytes
+Net -> SDK : Verbindung verwerfen
+note over Net : Schluss-Modus, stalls = 1
+Net -> SDK : neue Verbindung, Keep-alive aus
+Net -> Server : GET Range bytes=6656-14847, Connection: close
+Server --> Net : 206, Teil, Verbindung zu
+Net -> Net : Schließen = Ende des Teils
+Net -> Net : weiter bis alles da, Länge prüfen
+Net --> App : cb(ok, 200, Datei)
+@enduml
+```
+
+Warum so: Am Gerät kam ein Teil von 8192 Bytes nur bis 6656 Bytes an, danach 60 s nichts, und die Wiederholung hing genauso. Die fehlenden Bytes sitzen offenbar im SDK oder Funkmodul fest, solange die Verbindung offen bleibt. Statt 60 s auf den Wächter zu warten, nimmt der Kern nach 4 s das Empfangene als Anfang und holt den Rest mit einem neuen Range; ein Verbindungsende je Teil soll den Puffer leeren. Ob das die Ursache trifft, zeigen `stalls` und `close` in der Diagnose (Spec 004).
 
 ## Kopplung
 

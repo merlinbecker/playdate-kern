@@ -55,7 +55,9 @@ Die App lädt `kern.lua` zuerst und ruft einmal `Kern.setup{…}`. Die Module le
 ### Module (Auswahl)
 
 - `Settings.load()`, `paired()`, `hasServer()`, `setServer(addr)`, `setKey(key, device, name)`, `forgetKey()`, `forgetServer()`, `setUploadTcp(on)`, `parseAddress(text)`, `formatAddress()`; Werte in `Config`.
-- `Net.init()`, `request(method, path, body, cb(ok, status, body, headers), extra)`, `update()`, `wake()`, `hold()`, `keepWarm()`, `drop()`, `header(headers, name)`, `progress()`; `Net.busy`, `Net.unauthorized`.
+- `Net.init()`, `request(method, path, body, cb(ok, status, body, headers), extra)`, `fetch(path, cb, extra)`, `update()`, `wake()`, `hold()`, `keepWarm()`, `drop()`, `header(headers, name)`, `progress()`, `info()`; `Net.busy`, `Net.unauthorized`, `Net.last`, `Net.early`.
+  - `Net.fetch` holt eine Datei in Teilen zu `Net.PART_SIZE` (8192) mit `Range` (Spec 003). Bleibt ein Teil nach dem Kopf `Net.STALL_MS` (4000 ms) ohne neues Byte stehen, endet er mit dem Empfangenen und der Abruf fragt ab dem tatsächlichen Stand weiter; ab dann geht jeder Teil über eine eigene Verbindung mit `Connection: close` (Schluss-Modus). `Net.closeParts` (zunächst `false`) bleibt danach für die Sitzung `true`, spätere Abrufe starten gleich so; die App darf es setzen oder zurücksetzen. Ein Teil ohne ein Byte Körper zählt als Versuch (`Net.PART_TRIES`), danach Fehler `"Stillstand"` (Spec 004).
+  - `Net.info()` (laufende Anfrage) und `Net.last` (letzte): `path`, `method`, `phase`, `at`, `got`, `want`, `status`, `ms`, `err`, `early`; bei `Net.fetch` zusätzlich `part`, `stalls` (Anzahl unvollständiger Teile) und `close` (`true` im Schluss-Modus), in `Net.last` nach Erfolg und Fehler.
 - `NetTcp.request(…)`, `update()`, `progress()`.
 - `Outbox.load()`, `update()`, `addRecording(id, bytes, rate, endedAt, extra)`, `addChoice(card, value)`, `addCheck(card, item, action)`, `addInteraction(card, a)`, `status(id)`, `progress()`, `pending()`, `uploading()`, `hasRecording()`, `waiting()`; `Outbox.info`.
 - `Recorder.start()`, `stop()`, `update()`, `level()`, `seconds()`, `maxSeconds()`, `recover()`; `Recorder.recording`, `processing`, `lastCodec`.

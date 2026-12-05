@@ -35,7 +35,7 @@
 --   * Ist die Länge bekannt (Content-Length bzw. getProgress) und ganz da, gilt die Anfrage nach FINISH_GRACE_MS
 --     ohne Abschluss-Callback als fertig (Net.early zählt das, die Diagnose zeigt es). Die Verbindung wird
 --     dann verworfen: Ein verspäteter Callback des SDK träfe sonst die nächste Anfrage auf derselben Verbindung.
---   * Der Wächter zählt ab dem letzten empfangenen Stück (STALL_MS), nicht ab dem Start: Große Antworten
+--   * Der Wächter zählt ab dem letzten empfangenen Stück (WATCHDOG_MS), nicht ab dem Start: Große Antworten
 --     dürfen dauern, solange Daten fließen. Obergrenze je Anfrage MAX_MS.
 --   * Net.info() beschreibt die laufende bzw. letzte Anfrage (Pfad, Phase, Bytes empfangen/erwartet, Status,
 --     Dauer, Fehler) für Anzeige und Diagnose. Phasen: verbinden, kopf, body, fertig, fehler; at: die Phase,
@@ -49,6 +49,22 @@
 -- gilt die ganze Antwort. Ein gescheiterter Teil wird bis PART_TRIES-mal wiederholt (neue Verbindung).
 -- Net.busy bleibt über alle Teile gesetzt; der nächste Teil startet aus Net.update (nie aus einem Callback).
 -- Dazu: Lesepuffer des SDK auf READ_BUFFER (setReadBufferSize, wenn vorhanden).
+--
+-- Spec 004 (Stillstand im Teilabruf): Am Gerät kam auch ein Teil (Server: 206, volle 8192 Bytes) nur bis
+-- 6656 Bytes an, danach 60 s nichts; Wiederholung, wieder hängen. Ohne Teile fehlten ebenso ~1,8 KB am Ende.
+-- Vermutung (nicht gesichert): SDK bzw. Funkmodul reichen die letzten Bytes erst bei Verbindungsende oder
+-- neuen Daten durch, und die gehaltene Verbindung hält den Rest fest. Deshalb:
+--   * Stillstand: Bei Anfragen eines Teilabrufs endet ein Teil, wenn nach dem Kopf STALL_MS (4 s) lang kein
+--     Byte mehr kommt, obwohl noch welche fehlen, mit dem bisher Empfangenen (finish mit early = "stall",
+--     Verbindung verworfen; Net.early zählt das nicht). Vor dem Kopf und bei Net.request gilt der Wächter.
+--   * Net.fetch nimmt einen kürzeren 206-Teil als gültigen Anfang und fragt ab dem tatsächlichen Stand weiter
+--     (f.stalls zählt das). Ein Teil ohne ein Byte Körper zählt als Versuch (PART_TRIES), dann „Stillstand“.
+--   * Schluss-Modus: Nach dem ersten Stillstand geht jeder weitere Teil über eine frische Verbindung mit
+--     setKeepAlive(false) und `Connection: close`, damit das Verbindungsende den Rest herausdrückt.
+--     Net.closeParts bleibt für die Sitzung gesetzt, spätere Abrufe starten gleich so. Schließt der Server
+--     eine Verbindung eines Teilabrufs, ist das kein Fehler: Abschluss mit dem Empfangenen, Net.fetch prüft
+--     die Länge selbst. Bei Net.request bleibt das Schließen ein Fehler.
+--   * Messbar: Net.info und Net.last haben bei Teilabrufen `stalls` und `close`.
 
 Net = { busy = false, enabled = false, lastError = nil, unauthorized = false, opened = 0 }
 
@@ -66,6 +82,8 @@ Net.IDLE_MS, Net.HOLD_MS, Net.WARM_MS = IDLE_MS, HOLD_MS, WARM_MS
 Net.WATCHDOG_MS, Net.MAX_MS, Net.FINISH_GRACE_MS = WATCHDOG_MS, MAX_MS, FINISH_GRACE_MS
 Net.PART_SIZE = 8192  -- Spec 003: Größe eines Teils bei Net.fetch (nie über ~10 KB, siehe Befund)
 Net.PART_TRIES = PART_TRIES
+Net.STALL_MS = 4000   -- Spec 004: so lange ohne Byte nach dem Kopf beendet einen Teil (nur Teilabruf)
+Net.closeParts = false  -- Spec 004: Teile ohne Keep-alive (nach dem ersten Stillstand, für die Sitzung)
 Net.early = 0         -- Anfragen, die ohne Abschluss-Callback über die Länge abgeschlossen wurden
 Net.last = nil        -- Zustand der letzten abgeschlossenen Anfrage (siehe Net.info)
 Net.holdUntil = 0
@@ -158,19 +176,23 @@ start = function(method, path, body, cb, extra, fetch)
     cb(false, 0, nil)
     return true
   end
+  local close = fetch and fetch.close or false   -- Spec 004: Schluss-Modus, frische Verbindung je Teil
+  if close then Net.drop() end
   local conn, err = connection()
   if not conn then
     Net.lastError = err or "Netzwerk nicht erlaubt"
     cb(false, 0, nil)
     return true
   end
+  if close and conn.setKeepAlive then conn:setKeepAlive(false) end
   Net.busy = true
   local headers = {}
   if Config.token then headers["X-Token"] = Config.token end
   for k, v in pairs(extra or {}) do headers[k] = v end
+  if close then headers["Connection"] = "close" end
   local req = { started = now(), conn = conn, parts = {}, path = path, method = method, got = 0,
                 lastData = now(), phase = "verbinden", status = 0, want = nil, fullAt = nil, err = nil,
-                fetch = fetch }
+                fetch = fetch, close = close }
   current = req
   -- Erwartete Länge: Content-Length, sonst getProgress (gesamt), sonst nil
   local function expected()
@@ -198,7 +220,7 @@ start = function(method, path, body, cb, extra, fetch)
     local st = conn:getResponseStatus() or 0
     if st > 0 then
       req.status = st
-      if req.phase == "verbinden" then req.phase = "kopf" end
+      if req.phase == "verbinden" then req.phase, req.lastData = "kopf", now() end   -- Kopf zählt als Lebenszeichen
       if req.got > 0 then req.phase = "body" end
       expected()
     end
@@ -220,10 +242,11 @@ start = function(method, path, body, cb, extra, fetch)
     req.parts = nil
     local rh = conn.getResponseHeaders and conn:getResponseHeaders() or nil
     if status == 0 then Net.lastError = conn:getError() or "keine Verbindung" end
-    if early then Net.early = Net.early + 1 end
-    req.early = early
+    -- early: true = Länge ganz da ohne Callback (zählt in Net.early); "stall"/"closed" = Teilabruf (Spec 004)
+    if early == true then Net.early = Net.early + 1 end
+    req.early = early == true
     snapshot((ok and status > 0) and "fertig" or "fehler", status == 0 and Net.lastError or nil)
-    if ok and status > 0 and not early and cached and cached.conn == conn then
+    if ok and status > 0 and not early and not req.close and cached and cached.conn == conn then
       cached.lastUsed = now()            -- Verbindung bleibt offen für die nächste Anfrage
     elseif cached and cached.conn == conn then
       Net.drop()
@@ -250,7 +273,7 @@ start = function(method, path, body, cb, extra, fetch)
   end
   conn:setConnectionClosedCallback(function()
     if cached and cached.conn == conn then cached = nil end
-    finish(false)
+    if fetch then finish(true, "closed") else finish(false) end   -- Spec 004: Teil endet mit dem Empfangenen
   end)
   local ok, e
   if method == "GET" then
@@ -292,6 +315,8 @@ function Net.update()
       if req.status > 0 and want and req.got >= want then
         req.fullAt = req.fullAt or t
         if t - req.fullAt >= FINISH_GRACE_MS then req.finish(true, true) end
+      elseif req.fetch and req.status > 0 and t - req.lastData > Net.STALL_MS then
+        req.finish(true, "stall")         -- Spec 004: Teil steht nach dem Kopf, mit dem Empfangenen weiter
       elseif t - (req.lastData or req.started) > WATCHDOG_MS then
         req.fail("Zeitüberschreitung")
       elseif t - req.started > MAX_MS then
@@ -304,14 +329,15 @@ function Net.update()
 end
 
 -- Zustand einer Anfrage für Anzeige und Diagnose (ohne Argument: die laufende, sonst die letzte):
--- { path, method, phase, at, got, want, status, ms, err, early }; at: Phase beim Ende (nur abgeschlossene)
+-- { path, method, phase, at, got, want, status, ms, err, early }; at: Phase beim Ende (nur abgeschlossene).
+-- Teilabruf zusätzlich: part, stalls (unvollständige Teile), close (Schluss-Modus, Spec 004)
 function Net.info(req)
   req = req or current
   if not req then
     local f = fetching                    -- zwischen zwei Teilen
     if f then
       return { path = f.path, method = "GET", phase = "body", got = f.got, want = f.total, status = 206,
-               ms = now() - f.started, early = false, part = f.part }
+               ms = now() - f.started, early = false, part = f.part, stalls = f.stalls, close = f.close }
     end
     return Net.last
   end
@@ -322,7 +348,7 @@ function Net.info(req)
     i.got = f.got + (req.got or 0)
     i.want = f.total or req.want
     i.ms = (req.ms and (req.started + req.ms) or now()) - f.started
-    i.part = f.part
+    i.part, i.stalls, i.close = f.part, f.stalls, f.close
   end
   return i
 end
@@ -330,38 +356,61 @@ end
 -- Spec 003: Datei in Teilen holen (siehe Kopf). cb(ok, status, body, headers) wie Net.request; bei Erfolg
 -- status 200 und headers mit ETag und Content-Length der ganzen Datei. extra: Kopfzeilen für den ersten Teil
 -- (z. B. If-None-Match; 304 wird durchgereicht). false, wenn Net belegt ist.
+-- Spec 004: kürzere Teile (Stillstand, Schließen) gelten als Anfang; danach Schluss-Modus (f.close).
 function Net.fetch(path, cb, extra)
   if Net.busy then return false end
   local f = { path = path, cb = cb, extra = extra, parts = {}, got = 0, total = nil, etag = nil, part = 1,
-              tries = 0, started = now(), next = false }
+              tries = 0, started = now(), next = false, stalls = 0, close = Net.closeParts == true }
   fetching = f
   Net.busy = true
   local function done(ok, status, body, headers, msg)
     if fetching ~= f then return end
     fetching = nil
     Net.busy = false
+    if Net.last then Net.last.stalls, Net.last.close = f.stalls, f.close end
     if msg then
       Net.lastError = msg
       if Net.last then Net.last.err, Net.last.phase = msg, "fehler" end
     end
     cb(ok, status, body, headers)
   end
+  -- Teil noch einmal (die Verbindung ist schon verworfen), höchstens PART_TRIES Versuche je Teil
+  local function again()
+    if f.tries + 1 >= PART_TRIES then return false end
+    f.tries = f.tries + 1
+    f.next = true
+    Net.busy = true                        -- reserviert bis zum nächsten Teil (aus Net.update)
+    return true
+  end
+  -- Spec 004: Teil kam unvollständig an → zählen, ab jetzt jeder Teil auf eigener Verbindung
+  local function short()
+    f.stalls = f.stalls + 1
+    f.close, Net.closeParts = true, true
+  end
   local function sendPart()
     local h = {}
     if f.part == 1 then for k, v in pairs(f.extra or {}) do h[k] = v end end
     h["Range"] = string.format("bytes=%d-%d", f.got, f.got + Net.PART_SIZE - 1)
-    if f.etag and f.part > 1 then h["If-Range"] = f.etag end
-    start("GET", path, nil, function(ok, status, body, rh)
+    if f.etag and f.got > 0 then h["If-Range"] = f.etag end
+    start("GET", path, nil, function(ok, status, raw, rh)
       if fetching ~= f then return end
+      local body = raw or ""
       if status == 206 then
         local a, b, total = tostring(Net.header(rh, "Content-Range") or ""):match("bytes%s+(%d+)%-(%d+)/(%d+)")
         a, b, total = tonumber(a), tonumber(b), tonumber(total)
-        if not a or a ~= f.got or #(body or "") ~= b - a + 1 or (f.total and total ~= f.total) then
+        if not a or a ~= f.got or #body > b - a + 1 or (f.total and total ~= f.total) then
           return done(false, 0, nil, nil, "Teil passt nicht")
         end
         f.total, f.etag = total, f.etag or Net.header(rh, "ETag")
+        if #body < b - a + 1 then          -- Spec 004: kürzer als angekündigt (Stillstand oder Schließen)
+          short()
+          if #body == 0 then
+            if again() then return end
+            return done(false, 0, nil, nil, "Stillstand")
+          end
+        end
         f.parts[#f.parts + 1] = body
-        f.got, f.tries = f.got + #body, 0
+        f.got, f.tries = f.got + #body, 0   -- Fortschritt: Versuche neu zählen
         if f.got >= f.total then
           local data = table.concat(f.parts)
           f.parts = nil
@@ -374,14 +423,17 @@ function Net.fetch(path, cb, extra)
         Net.busy = true                      -- reserviert bis zum nächsten Teil (aus Net.update)
         return
       end
-      if status == 0 and f.tries + 1 < PART_TRIES then
-        f.tries = f.tries + 1                -- Teil noch einmal (die Verbindung ist schon verworfen)
-        f.next = true
-        Net.busy = true
-        return
+      if status == 200 then                  -- ganze Datei: nur vollständig weiterreichen (Spec 004)
+        local cl = tonumber(Net.header(rh, "Content-Length") or "")
+        if cl and #body < cl then
+          short()
+          if again() then return end
+          return done(false, 0, nil, nil, "Stillstand")
+        end
       end
+      if status == 0 and again() then return end
       -- 200 (kein Range bzw. Datei geändert), 304, 4xx/5xx, endgültig gescheitert: durchreichen
-      done(ok, status, body, rh)
+      done(ok, status, raw, rh)
     end, h, f)
   end
   f.send = sendPart
